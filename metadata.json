@@ -1,0 +1,6 @@
+{
+  "name": "Cadde GSM Android Servis",
+  "description": "Cadde GSM Turgutlu teknik servis, aksesuar, cihaz stok, ortak cihaz havuzu, veresiye ve kasa yönetim uygulaması.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

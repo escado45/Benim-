@@ -1,0 +1,397 @@
+{
+  "entities": {
+    "RepairTicket": {
+      "title": "RepairTicket",
+      "description": "Teknik Servis cihaz onarım kaydı.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 30
+        },
+        "deviceModel": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "imei": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "issue": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 300
+        },
+        "estimatedPrice": {
+          "type": "number"
+        },
+        "deposit": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Beklemede", "İşlemde", "Parça Bekliyor", "Hazır", "Teslim Edildi"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "warrantyMonths": {
+          "type": "number",
+          "enum": [1, 3, 6, 9]
+        },
+        "warrantyEndsAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "customerName", "phone", "deviceModel", "issue", "estimatedPrice", "deposit", "status", "warrantyMonths", "warrantyEndsAt", "createdAt", "updatedAt"]
+    },
+    "AccessoryItem": {
+      "title": "AccessoryItem",
+      "description": "Aksesuar stok ve satış kaydı.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Kılıf", "Ekran Koruyucu", "Şarj & Kablo", "Kulaklık", "Diğer"]
+        },
+        "costPrice": {
+          "type": "number"
+        },
+        "salePrice": {
+          "type": "number"
+        },
+        "stock": {
+          "type": "number"
+        },
+        "minStock": {
+          "type": "number"
+        },
+        "qrCode": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "visualNotes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "category", "costPrice", "salePrice", "stock", "minStock", "qrCode", "visualNotes", "createdAt", "updatedAt"]
+    },
+    "DeviceItem": {
+      "title": "DeviceItem",
+      "description": "Mağaza telefon / cihaz envanter kaydı.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "brandModel": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "specs": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "condition": {
+          "type": "string",
+          "enum": ["Sıfır", "İkinci El", "Yurt Dışı"]
+        },
+        "imei": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "buyPrice": {
+          "type": "number"
+        },
+        "sellPrice": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Stokta", "Rezerve", "Satıldı"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "brandModel", "condition", "buyPrice", "sellPrice", "status", "createdAt", "updatedAt"]
+    },
+    "SharedDevice": {
+      "title": "SharedDevice",
+      "description": "Ortak Cihaz Havuzu bayi paylaşım kaydı.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "brandModel": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "specs": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "poolPrice": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Müsait", "Opsiyonlandı", "Satıldı"]
+        },
+        "contactPhone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "dealerName", "brandModel", "poolPrice", "status", "createdAt", "updatedAt"]
+    },
+    "CreditRecord": {
+      "title": "CreditRecord",
+      "description": "Müşteri veresiye / cari alacak kaydı.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 30
+        },
+        "description": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 250
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "paidAmount": {
+          "type": "number"
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Açık", "Kısmi", "Kapandı"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "customerName", "phone", "description", "totalAmount", "paidAmount", "status", "createdAt", "updatedAt"]
+    },
+    "CashEntry": {
+      "title": "CashEntry",
+      "description": "Kasa gelir ve gider hareketi.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["Gelir", "Gider"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Teknik Servis", "Aksesuar", "Cihaz Satış", "Veresiye Tahsilat", "Toptancı / Parça", "Dükkan Gideri", "Diğer"]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 250
+        },
+        "amount": {
+          "type": "number"
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["Nakit", "Kart / POS", "Havale / EFT"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "type", "category", "description", "amount", "paymentMethod", "createdAt", "updatedAt"]
+    },
+    "DealerProduct": {
+      "title": "DealerProduct",
+      "description": "Bayi ağı ortak paylaşım ürünü (yalnızca yönetici onayı sonrası görünür).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 240
+        },
+        "price": {
+          "type": "number"
+        },
+        "contactPhone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "sold": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "dealerName", "title", "description", "price", "approvalStatus", "sold", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/repairs/{repairId}": {
+      "schema": { "$ref": "#/entities/RepairTicket" },
+      "description": "Teknik Servis cihaz onarım kayıtları."
+    },
+    "/accessories/{accessoryId}": {
+      "schema": { "$ref": "#/entities/AccessoryItem" },
+      "description": "Aksesuar envanteri ve fiyat bilgileri."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceItem" },
+      "description": "Mağaza cihaz stok kayıtları."
+    },
+    "/shared_devices/{sharedDeviceId}": {
+      "schema": { "$ref": "#/entities/SharedDevice" },
+      "description": "Ortak cihaz havuzu kayıtları."
+    },
+    "/credits/{creditId}": {
+      "schema": { "$ref": "#/entities/CreditRecord" },
+      "description": "Müşteri veresiye ve tahsilat kayıtları."
+    },
+    "/cash_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/CashEntry" },
+      "description": "Kasa gelir ve gider hareketleri."
+    },
+    "/dealer_products/{productId}": {
+      "schema": { "$ref": "#/entities/DealerProduct" },
+      "description": "Bayi ağı onaylı ortak paylaşım ürünleri."
+    }
+  }
+}

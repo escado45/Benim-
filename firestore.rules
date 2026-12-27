@@ -1,0 +1,385 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isVerifiedUser() && request.auth.uid == ownerId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'cyberufi@gmail.com';
+    }
+
+    function isValidNonNegNumber(val, maxVal) {
+      return (val is int || val is float) && val >= 0 && val <= maxVal;
+    }
+
+    function isValidPosNumber(val, maxVal) {
+      return (val is int || val is float) && val > 0 && val <= maxVal;
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+
+    function isValidRepair(data) {
+      return data.keys().hasAll([
+        'ownerId', 'customerName', 'phone', 'deviceModel', 'imei',
+        'issue', 'estimatedPrice', 'deposit', 'status', 'notes',
+        'warrantyMonths', 'warrantyEndsAt', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'customerName', 'phone', 'deviceModel', 'imei',
+        'issue', 'estimatedPrice', 'deposit', 'status', 'notes',
+        'warrantyMonths', 'warrantyEndsAt', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100
+      && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 30
+      && data.deviceModel is string && data.deviceModel.size() >= 2 && data.deviceModel.size() <= 100
+      && data.imei is string && data.imei.size() <= 32
+      && data.issue is string && data.issue.size() >= 2 && data.issue.size() <= 300
+      && isValidNonNegNumber(data.estimatedPrice, 10000000)
+      && isValidNonNegNumber(data.deposit, 10000000)
+      && data.deposit <= data.estimatedPrice
+      && data.status in ['Beklemede', 'İşlemde', 'Parça Bekliyor', 'Hazır', 'Teslim Edildi']
+      && data.notes is string && data.notes.size() <= 500
+      && data.warrantyMonths in [1, 3, 6, 9]
+      && data.warrantyEndsAt is string && data.warrantyEndsAt.size() <= 40
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAccessory(data) {
+      return data.keys().hasAll([
+        'ownerId', 'name', 'category', 'costPrice', 'salePrice',
+        'stock', 'minStock', 'qrCode', 'visualNotes', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'name', 'category', 'costPrice', 'salePrice',
+        'stock', 'minStock', 'qrCode', 'visualNotes', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+      && data.category in ['Kılıf', 'Ekran Koruyucu', 'Şarj & Kablo', 'Kulaklık', 'Diğer']
+      && isValidNonNegNumber(data.costPrice, 1000000)
+      && isValidNonNegNumber(data.salePrice, 1000000)
+      && data.stock is int && data.stock >= 0 && data.stock <= 100000
+      && data.minStock is int && data.minStock >= 0 && data.minStock <= 10000
+      && data.qrCode is string && data.qrCode.size() <= 120
+      && data.visualNotes is string && data.visualNotes.size() <= 300
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidDevice(data) {
+      return data.keys().hasAll([
+        'ownerId', 'brandModel', 'specs', 'condition', 'imei',
+        'buyPrice', 'sellPrice', 'status', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'brandModel', 'specs', 'condition', 'imei',
+        'buyPrice', 'sellPrice', 'status', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.brandModel is string && data.brandModel.size() >= 2 && data.brandModel.size() <= 120
+      && data.specs is string && data.specs.size() <= 120
+      && data.condition in ['Sıfır', 'İkinci El', 'Yurt Dışı']
+      && data.imei is string && data.imei.size() <= 32
+      && isValidNonNegNumber(data.buyPrice, 10000000)
+      && isValidNonNegNumber(data.sellPrice, 10000000)
+      && data.status in ['Stokta', 'Rezerve', 'Satıldı']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedDevice(data) {
+      return data.keys().hasAll([
+        'ownerId', 'dealerName', 'brandModel', 'specs', 'poolPrice',
+        'status', 'contactPhone', 'notes', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'dealerName', 'brandModel', 'specs', 'poolPrice',
+        'status', 'contactPhone', 'notes', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.dealerName is string && data.dealerName.size() >= 2 && data.dealerName.size() <= 100
+      && data.brandModel is string && data.brandModel.size() >= 2 && data.brandModel.size() <= 120
+      && data.specs is string && data.specs.size() <= 120
+      && isValidNonNegNumber(data.poolPrice, 10000000)
+      && data.status in ['Müsait', 'Opsiyonlandı', 'Satıldı']
+      && data.contactPhone is string && data.contactPhone.size() <= 30
+      && data.notes is string && data.notes.size() <= 300
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCredit(data) {
+      return data.keys().hasAll([
+        'ownerId', 'customerName', 'phone', 'description',
+        'totalAmount', 'paidAmount', 'dueDate', 'status',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'customerName', 'phone', 'description',
+        'totalAmount', 'paidAmount', 'dueDate', 'status',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100
+      && data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 30
+      && data.description is string && data.description.size() >= 2 && data.description.size() <= 250
+      && isValidPosNumber(data.totalAmount, 10000000)
+      && isValidNonNegNumber(data.paidAmount, 10000000)
+      && data.paidAmount <= data.totalAmount
+      && data.dueDate is string && data.dueDate.size() <= 30
+      && data.status in ['Açık', 'Kısmi', 'Kapandı']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCashEntry(data) {
+      return data.keys().hasAll([
+        'ownerId', 'type', 'category', 'description',
+        'amount', 'paymentMethod', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'type', 'category', 'description',
+        'amount', 'paymentMethod', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.type in ['Gelir', 'Gider']
+      && data.category in [
+        'Teknik Servis', 'Aksesuar', 'Cihaz Satış',
+        'Veresiye Tahsilat', 'Toptancı / Parça', 'Dükkan Gideri', 'Diğer'
+      ]
+      && data.description is string && data.description.size() >= 2 && data.description.size() <= 250
+      && isValidPosNumber(data.amount, 10000000)
+      && data.paymentMethod in ['Nakit', 'Kart / POS', 'Havale / EFT']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidDealerProduct(data) {
+      return data.keys().hasAll([
+        'ownerId', 'dealerName', 'title', 'description', 'price',
+        'contactPhone', 'approvalStatus', 'sold', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'dealerName', 'title', 'description', 'price',
+        'contactPhone', 'approvalStatus', 'sold', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.dealerName is string && data.dealerName.size() >= 2 && data.dealerName.size() <= 80
+      && data.title is string && data.title.size() >= 2 && data.title.size() <= 100
+      && data.description is string && data.description.size() >= 3 && data.description.size() <= 240
+      && isValidPosNumber(data.price, 10000000)
+      && data.contactPhone is string && data.contactPhone.size() <= 30
+      && data.approvalStatus in ['pending', 'approved', 'rejected']
+      && data.sold is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /repairs/{repairId} {
+      allow get: if isVerifiedUser() && isValidId(repairId) && isOwner(existing().ownerId);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(repairId)
+        && isValidRepair(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(repairId)
+        && isValidRepair(incoming())
+        && isOwner(existing().ownerId)
+        && existing().status != 'Teslim Edildi'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'customerName', 'phone', 'deviceModel', 'imei', 'issue',
+            'estimatedPrice', 'deposit', 'status', 'notes',
+            'warrantyMonths', 'warrantyEndsAt', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(repairId) && isOwner(existing().ownerId);
+    }
+
+    match /accessories/{accessoryId} {
+      allow get: if isVerifiedUser() && isValidId(accessoryId) && isOwner(existing().ownerId);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(accessoryId)
+        && isValidAccessory(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(accessoryId)
+        && isValidAccessory(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'category', 'costPrice', 'salePrice', 'stock', 'minStock', 'qrCode', 'visualNotes', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(accessoryId) && isOwner(existing().ownerId);
+    }
+
+    match /devices/{deviceId} {
+      allow get: if isVerifiedUser() && isValidId(deviceId) && isOwner(existing().ownerId);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(deviceId)
+        && isValidDevice(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(deviceId)
+        && isValidDevice(incoming())
+        && isOwner(existing().ownerId)
+        && existing().status != 'Satıldı'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'brandModel', 'specs', 'condition', 'imei', 'buyPrice', 'sellPrice', 'status', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(deviceId) && isOwner(existing().ownerId);
+    }
+
+    match /shared_devices/{sharedDeviceId} {
+      allow get: if isVerifiedUser() && isValidId(sharedDeviceId) && isOwner(existing().ownerId);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(sharedDeviceId)
+        && isValidSharedDevice(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(sharedDeviceId)
+        && isValidSharedDevice(incoming())
+        && isOwner(existing().ownerId)
+        && existing().status != 'Satıldı'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'dealerName', 'brandModel', 'specs', 'poolPrice', 'status', 'contactPhone', 'notes', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(sharedDeviceId) && isOwner(existing().ownerId);
+    }
+
+    match /credits/{creditId} {
+      allow get: if isVerifiedUser() && isValidId(creditId) && isOwner(existing().ownerId);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(creditId)
+        && isValidCredit(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(creditId)
+        && isValidCredit(incoming())
+        && isOwner(existing().ownerId)
+        && existing().status != 'Kapandı'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'status', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'customerName', 'phone', 'description', 'totalAmount', 'paidAmount', 'dueDate', 'status', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(creditId) && isOwner(existing().ownerId);
+    }
+
+    match /cash_entries/{entryId} {
+      allow get: if isVerifiedUser() && isValidId(entryId) && isOwner(existing().ownerId);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(entryId)
+        && isValidCashEntry(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(entryId)
+        && isValidCashEntry(incoming())
+        && isOwner(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'type', 'category', 'description', 'amount', 'paymentMethod', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(entryId) && isOwner(existing().ownerId);
+    }
+
+    match /dealer_products/{productId} {
+      allow get: if isValidId(productId) && (existing().approvalStatus == 'approved' || isAdmin());
+      allow list: if existing().approvalStatus == 'approved' || isAdmin();
+      allow create: if isAdmin()
+        && isValidId(productId)
+        && isValidDealerProduct(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(productId)
+        && isValidDealerProduct(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'approvalStatus', 'sold', 'title', 'description', 'price', 'contactPhone', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+  }
+}
