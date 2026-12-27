@@ -29,7 +29,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   const isHome = activeModule === 'home';
 
   return (
-    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E8EDF3]">
+    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E8EDF3] pt-[env(safe-area-inset-top)]">
       <div className="max-w-5xl mx-auto px-4 sm:px-6 h-[68px] flex items-center justify-between gap-3">
         {isHome ? (
           <div className="flex items-center gap-3 min-w-0">

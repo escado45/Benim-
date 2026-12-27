@@ -9,6 +9,7 @@ import {
   buildFeatureVectorFromRgba,
   computeVisualSimilarityScore,
 } from './localVisualMatch';
+import { isAndroidNativeApk, mapGoogleAuthError } from './runtimeEnv';
 
 function createMemoryStorage(): StorageLike & { dump(): Record<string, string> } {
   const map = new Map<string, string>();
@@ -219,4 +220,45 @@ test('localVisualMatch: scores identical RGB patterns at 100 and distinct patter
   assert.equal(computeVisualSimilarityScore(redVec, redVec), 100);
   const crossScore = computeVisualSimilarityScore(redVec, blueVec);
   assert.ok(crossScore < 45, `Expected distinct colors to score < 45, got ${crossScore}`);
+});
+
+test('runtimeEnv: detects Android APK WebView accurately and maps Firebase Auth errors to Turkish', () => {
+  assert.equal(
+    isAndroidNativeApk({
+      location: { protocol: 'https:' } as Location,
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Linux; Android 14; SM-S918B Build/UP1A; wv) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36',
+      } as Navigator,
+    }),
+    true
+  );
+
+  assert.equal(
+    isAndroidNativeApk({
+      location: { protocol: 'capacitor:' } as Location,
+      navigator: { userAgent: 'Mozilla/5.0' } as Navigator,
+    }),
+    true
+  );
+
+  assert.equal(
+    isAndroidNativeApk({
+      location: { protocol: 'https:' } as Location,
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+      } as Navigator,
+    }),
+    false
+  );
+
+  assert.match(
+    mapGoogleAuthError({ code: 'auth/unauthorized-domain' }),
+    /Gmail adresinizi yazarak/
+  );
+  assert.match(
+    mapGoogleAuthError({ code: 'auth/popup-blocked' }),
+    /açılır pencereyi engelledi/
+  );
 });

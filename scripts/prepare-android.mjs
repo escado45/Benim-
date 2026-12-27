@@ -50,6 +50,8 @@ if (phase === 'pre') {
       '    <uses-permission android:name="android.permission.INTERNET" />',
       '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
       '    <uses-permission android:name="android.permission.CAMERA" />',
+      '    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
+      '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
       '    <uses-feature android:name="android.hardware.camera" android:required="false" />',
     ];
     for (const line of additions) {

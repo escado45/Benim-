@@ -212,7 +212,7 @@ function CaddeGsmShell() {
   }
 
   return (
-    <div className="min-h-dvh bg-[#F8FAFC] text-[#0F172A] flex flex-col">
+    <div className="min-h-dvh bg-[#F8FAFC] text-[#0F172A] flex flex-col pb-[env(safe-area-inset-bottom)]">
       <AppHeader
         activeModule={activeModule}
         isSyncing={shop.isSyncing}
@@ -269,6 +269,8 @@ function CaddeGsmShell() {
             isCloudVerified={shop.isCloudVerified}
             onGoogleSignIn={() => void shop.handleGoogleSignIn(shop.boundEmail)}
             onSignOutGoogle={() => void shop.handleSignOut()}
+            onExportBackup={shop.exportAccountBackup}
+            onImportBackup={shop.importAccountBackup}
             onLogoutSession={handleLogoutSession}
           />
         )}

@@ -18,6 +18,11 @@ import {
   loginDealer,
   setupAdminPasscode,
 } from '../services/dealerNetworkApi';
+import {
+  isAndroidNativeApk,
+  loadSavedGmails,
+  rememberGmail,
+} from '../utils/runtimeEnv';
 import type {
   DealerSessionProfile,
   NetworkStatusSummary,
@@ -35,7 +40,9 @@ interface AppEntryAuthGateProps {
   isCloudVerified: boolean;
   lockdownState: AppLockdownState | null;
   onClearLockdown: () => void;
-  onGoogleSignIn: (expectedEmail?: string) => Promise<void>;
+  onGoogleSignIn: (
+    expectedEmail?: string
+  ) => Promise<{ ok: boolean; email?: string; error?: string }>;
   onAdminAuthenticated: (token: string, adminEmail: string) => void;
   onDealerAuthenticated: (token: string, dealer: DealerSessionProfile) => void;
   onSecurityEnforced: (type: 'wiped' | 'locked' | 'kicked', message: string) => Promise<void>;
@@ -55,11 +62,15 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
   onDealerAuthenticated,
   onSecurityEnforced,
 }) => {
+  const isAndroidApk = isAndroidNativeApk();
+  const [savedGmails, setSavedGmails] = useState<string[]>(() => loadSavedGmails());
   const [activeTab, setActiveTab] = useState<EntryTab>('admin');
   const [adminRecoveryOpen, setAdminRecoveryOpen] = useState(false);
 
   // Admin state (own Gmail + Passcode)
-  const [adminEmail, setAdminEmail] = useState(googleUser?.email ?? '');
+  const [adminEmail, setAdminEmail] = useState(
+    () => googleUser?.email ?? loadSavedGmails()[0] ?? ''
+  );
   const [adminPasscode, setAdminPasscode] = useState('');
   const [adminConfirmPasscode, setAdminConfirmPasscode] = useState('');
   const [adminError, setAdminError] = useState<string | null>(null);
@@ -108,6 +119,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
     setIsAdminBusy(true);
     try {
       const res = await setupAdminPasscode(cleanEmail, clean);
+      setSavedGmails(rememberGmail(res.adminEmail || cleanEmail));
       setAdminPasscode('');
       setAdminConfirmPasscode('');
       setAdminRecoveryOpen(false);
@@ -134,6 +146,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
     setIsAdminBusy(true);
     try {
       const res = await loginAdmin(cleanEmail, adminPasscode.trim());
+      setSavedGmails(rememberGmail(res.adminEmail || cleanEmail));
       setAdminPasscode('');
       setAdminRecoveryOpen(false);
       onAdminAuthenticated(res.token, res.adminEmail || cleanEmail);
@@ -152,7 +165,22 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
     }
     setIsGoogleBusy(true);
     try {
-      await onGoogleSignIn(expectedEmail);
+      const result = await onGoogleSignIn(expectedEmail);
+      if (!result.ok) {
+        const msg =
+          result.error ||
+          'Google penceresi açılamadı. Aşağıdan Gmail adresinizi yazarak devam edebilirsiniz.';
+        if (target === 'admin') setAdminError(msg);
+        else setDealerError(msg);
+      } else if (result.email) {
+        setSavedGmails(rememberGmail(result.email));
+        if (target === 'admin') {
+          setAdminEmail(result.email);
+        } else {
+          setDealerEmail(result.email);
+          setDealerStep(2);
+        }
+      }
     } catch {
       const msg = 'Google penceresi açılamadı. Aşağıdan Gmail adresinizi yazarak devam edebilirsiniz.';
       if (target === 'admin') setAdminError(msg);
@@ -170,6 +198,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
       setDealerError('Geçerli bir Gmail / e-posta adresi girin.');
       return;
     }
+    setSavedGmails(rememberGmail(clean));
     setDealerEmail(clean);
     setDealerStep(2);
   };
@@ -262,7 +291,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
   }
 
   return (
-    <div className="min-h-dvh bg-[#F8FAFC] text-[#0F172A] flex flex-col justify-center px-4 py-8 sm:py-12">
+    <div className="min-h-dvh bg-[#F8FAFC] text-[#0F172A] flex flex-col justify-center px-4 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] sm:py-12">
       <div className="w-full max-w-[460px] mx-auto space-y-6">
         {/* Brand Header */}
         <header className="flex flex-col items-center text-center">
@@ -383,19 +412,43 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  disabled={isGoogleBusy}
-                  onClick={() => void handleConnectGmail(adminEmail, 'admin')}
-                  className="w-full min-h-[44px] px-4 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 active:scale-[0.99] transition inline-flex items-center justify-center gap-2 disabled:opacity-60"
-                >
-                  <Cloud className="w-4 h-4 shrink-0" />
-                  {googleUser?.email && adminEmail.trim().toLowerCase() === googleUser.email.toLowerCase()
-                    ? `Google Bağlandı: ${googleUser.email}`
-                    : isGoogleBusy
-                      ? 'Google Hesabına Bağlanıyor...'
-                      : 'Yönetici Gmail Hesabı ile Bağlan'}
-                </button>
+                {!isAndroidApk && (
+                  <button
+                    type="button"
+                    disabled={isGoogleBusy}
+                    onClick={() => void handleConnectGmail(adminEmail, 'admin')}
+                    className="w-full min-h-[44px] px-4 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 active:scale-[0.99] transition inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                  >
+                    <Cloud className="w-4 h-4 shrink-0" />
+                    {googleUser?.email && adminEmail.trim().toLowerCase() === googleUser.email.toLowerCase()
+                      ? `Google Bağlandı: ${googleUser.email}`
+                      : isGoogleBusy
+                        ? 'Google Hesabına Bağlanıyor...'
+                        : 'Yönetici Gmail Hesabı ile Bağlan'}
+                  </button>
+                )}
+
+                {savedGmails.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {savedGmails.map((saved) => (
+                      <button
+                        key={saved}
+                        type="button"
+                        onClick={() => {
+                          setAdminEmail(saved);
+                          setAdminError(null);
+                        }}
+                        className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition ${
+                          adminEmail.trim().toLowerCase() === saved
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {saved}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {!networkStatus.adminConfigured ? (
                   <form onSubmit={handleAdminSetup} className="space-y-3.5" noValidate>
@@ -598,25 +651,51 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                       </p>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={isGoogleBusy}
-                      onClick={() => void handleConnectGmail(dealerEmail, 'dealer')}
-                      className="w-full min-h-[48px] px-4 rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 active:scale-[0.99] transition inline-flex items-center justify-center gap-2 disabled:opacity-60"
-                    >
-                      <Cloud className="w-4 h-4 shrink-0" />
-                      {isGoogleBusy
-                        ? 'Google Hesabına Bağlanıyor...'
-                        : 'Google (Gmail) Hesabı ile Bağlan'}
-                    </button>
+                    {!isAndroidApk && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isGoogleBusy}
+                          onClick={() => void handleConnectGmail(dealerEmail, 'dealer')}
+                          className="w-full min-h-[48px] px-4 rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 active:scale-[0.99] transition inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                        >
+                          <Cloud className="w-4 h-4 shrink-0" />
+                          {isGoogleBusy
+                            ? 'Google Hesabına Bağlanıyor...'
+                            : 'Google (Gmail) Hesabı ile Bağlan'}
+                        </button>
 
-                    <div className="relative flex items-center justify-center">
-                      <span className="h-px w-full bg-slate-200" aria-hidden="true" />
-                      <span className="bg-white px-3 text-[11px] font-semibold text-slate-400 whitespace-nowrap">
-                        veya Gmail adresinizi yazın
-                      </span>
-                      <span className="h-px w-full bg-slate-200" aria-hidden="true" />
-                    </div>
+                        <div className="relative flex items-center justify-center">
+                          <span className="h-px w-full bg-slate-200" aria-hidden="true" />
+                          <span className="bg-white px-3 text-[11px] font-semibold text-slate-400 whitespace-nowrap">
+                            veya Gmail adresinizi yazın
+                          </span>
+                          <span className="h-px w-full bg-slate-200" aria-hidden="true" />
+                        </div>
+                      </>
+                    )}
+
+                    {savedGmails.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {savedGmails.map((saved) => (
+                          <button
+                            key={saved}
+                            type="button"
+                            onClick={() => {
+                              setDealerEmail(saved);
+                              setDealerError(null);
+                            }}
+                            className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition ${
+                              dealerEmail.trim().toLowerCase() === saved
+                                ? 'bg-emerald-700 text-white border-emerald-700'
+                                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {saved}
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     <form onSubmit={handleContinueWithEmail} className="space-y-3" noValidate>
                       <div>
@@ -686,17 +765,18 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                       </button>
                     </div>
 
-                    {googleUser?.email?.trim().toLowerCase() !== dealerEmail.trim().toLowerCase() && (
-                      <button
-                        type="button"
-                        disabled={isGoogleBusy}
-                        onClick={() => void handleConnectGmail(dealerEmail, 'dealer')}
-                        className="w-full min-h-[40px] px-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 transition inline-flex items-center justify-center gap-1.5"
-                      >
-                        <Cloud className="w-3.5 h-3.5" />
-                        {dealerEmail} ile Google Senkronizasyonunu Bağla
-                      </button>
-                    )}
+                    {!isAndroidApk &&
+                      googleUser?.email?.trim().toLowerCase() !== dealerEmail.trim().toLowerCase() && (
+                        <button
+                          type="button"
+                          disabled={isGoogleBusy}
+                          onClick={() => void handleConnectGmail(dealerEmail, 'dealer')}
+                          className="w-full min-h-[40px] px-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 transition inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Cloud className="w-3.5 h-3.5" />
+                          {dealerEmail} ile Google Senkronizasyonunu Bağla
+                        </button>
+                      )}
 
                     <div>
                       <label

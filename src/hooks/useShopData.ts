@@ -38,6 +38,7 @@ import {
   saveAccessoryPhoto,
   saveRepairPhotos,
 } from '../utils/photoStore';
+import { mapGoogleAuthError, rememberGmail } from '../utils/runtimeEnv';
 import type {
   AccessoryCategory,
   AccessoryItem,
@@ -212,29 +213,137 @@ export function useShopData(boundEmail: string | null) {
     }
   }, [accountScope, isCloudVerified, pushPendingOfflineRecords, showNotice, syncEval.boundEmail, user]);
 
+  useEffect(() => {
+    if (syncEval.boundEmail) {
+      rememberGmail(syncEval.boundEmail);
+    }
+  }, [syncEval.boundEmail]);
+
   const handleGoogleSignIn = useCallback(
-    async (expectedEmail?: string) => {
+    async (expectedEmail?: string): Promise<{ ok: boolean; email?: string; error?: string }> => {
       setErrorBanner(null);
       const hint = expectedEmail || syncEval.boundEmail || undefined;
       try {
         const cred = await signInWithGoogle(hint);
         const signedEmail = cred.user.email?.trim().toLowerCase() ?? '';
+        if (signedEmail) {
+          rememberGmail(signedEmail);
+        }
         if (syncEval.boundEmail && signedEmail && signedEmail !== syncEval.boundEmail) {
-          setErrorBanner(
-            `Seçilen Google hesabı (${signedEmail}) giriş yaptığınız hesapla (${syncEval.boundEmail}) eşleşmiyor. Güvenlik nedeniyle bulut eşitlemesi durduruldu.`
-          );
-          return;
+          const mismatchMsg = `Seçilen Google hesabı (${signedEmail}) giriş yaptığınız hesapla (${syncEval.boundEmail}) eşleşmiyor. Güvenlik nedeniyle bulut eşitlemesi durduruldu.`;
+          setErrorBanner(mismatchMsg);
+          return { ok: false, email: signedEmail, error: mismatchMsg };
         }
         showNotice(
           signedEmail
             ? `${signedEmail} Gmail senkronizasyonu bağlandı`
             : 'Google hesabı bağlandı'
         );
-      } catch {
-        setErrorBanner('Google ile giriş tamamlanamadı.');
+        return { ok: true, email: signedEmail };
+      } catch (err) {
+        const msg = mapGoogleAuthError(err);
+        setErrorBanner(msg);
+        return { ok: false, error: msg };
       }
     },
     [showNotice, syncEval.boundEmail]
+  );
+
+  const exportAccountBackup = useCallback(() => {
+    if (!accountScope || !syncEval.boundEmail) return;
+    try {
+      const payload = {
+        app: 'Cadde GSM Android Servis',
+        version: 1,
+        boundEmail: syncEval.boundEmail,
+        exportedAt: new Date().toISOString(),
+        data,
+        accessoryPhotos,
+        repairPhotos,
+      };
+      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const safeName = syncEval.boundEmail.replace(/[^a-z0-9]/gi, '_');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cadde-gsm-${safeName}-yedek.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      showNotice(`${syncEval.boundEmail} yedeği indirildi`);
+    } catch {
+      setErrorBanner('Yedek dosyası oluşturulamadı.');
+    }
+  }, [accessoryPhotos, accountScope, data, repairPhotos, showNotice, syncEval.boundEmail]);
+
+  const importAccountBackup = useCallback(
+    async (file: File) => {
+      if (!accountScope || !syncEval.boundEmail) return;
+      setErrorBanner(null);
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as {
+          boundEmail?: string;
+          data?: Partial<ShopDataState>;
+          accessoryPhotos?: Record<string, string>;
+          repairPhotos?: Record<string, string[]>;
+        };
+        if (!parsed || typeof parsed !== 'object' || !parsed.data) {
+          setErrorBanner('Geçersiz yedek dosyası seçildi.');
+          return;
+        }
+        if (
+          parsed.boundEmail &&
+          parsed.boundEmail.trim().toLowerCase() !== syncEval.boundEmail
+        ) {
+          setErrorBanner(
+            `Bu yedek ${parsed.boundEmail} hesabına ait. Güvenlik nedeniyle yalnızca ${syncEval.boundEmail} yedeği yüklenebilir.`
+          );
+          return;
+        }
+        const empty = createEmptyShopData();
+        const restored: ShopDataState = {
+          repairs: Array.isArray(parsed.data.repairs) ? parsed.data.repairs : empty.repairs,
+          accessories: Array.isArray(parsed.data.accessories)
+            ? parsed.data.accessories
+            : empty.accessories,
+          devices: Array.isArray(parsed.data.devices) ? parsed.data.devices : empty.devices,
+          sharedDevices: Array.isArray(parsed.data.sharedDevices)
+            ? parsed.data.sharedDevices
+            : empty.sharedDevices,
+          credits: Array.isArray(parsed.data.credits) ? parsed.data.credits : empty.credits,
+          cashEntries: Array.isArray(parsed.data.cashEntries)
+            ? parsed.data.cashEntries
+            : empty.cashEntries,
+        };
+        setData(restored);
+        saveScopedLocalShopData(accountScope, restored);
+
+        if (parsed.accessoryPhotos && typeof parsed.accessoryPhotos === 'object') {
+          for (const [id, photo] of Object.entries(parsed.accessoryPhotos)) {
+            if (typeof photo === 'string' && photo.startsWith('data:image/')) {
+              saveAccessoryPhoto(accountScope, id, photo);
+            }
+          }
+          setAccessoryPhotos(loadAccessoryPhotos(accountScope));
+        }
+
+        if (parsed.repairPhotos && typeof parsed.repairPhotos === 'object') {
+          for (const [id, photos] of Object.entries(parsed.repairPhotos)) {
+            if (Array.isArray(photos) && photos.length > 0) {
+              saveRepairPhotos(accountScope, id, photos);
+            }
+          }
+          setRepairPhotos(loadRepairPhotos(accountScope));
+        }
+
+        showNotice(`${syncEval.boundEmail} yedeği geri yüklendi`);
+      } catch {
+        setErrorBanner('Yedek dosyası okunamadı. Lütfen geçerli bir Cadde GSM yedeği seçin.');
+      }
+    },
+    [accountScope, showNotice, syncEval.boundEmail]
   );
 
   const handleSignOut = useCallback(async () => {
@@ -781,6 +890,8 @@ export function useShopData(boundEmail: string | null) {
     refreshData,
     handleGoogleSignIn,
     handleSignOut,
+    exportAccountBackup,
+    importAccountBackup,
     addRepair,
     updateRepairStatus,
     deleteRepair,

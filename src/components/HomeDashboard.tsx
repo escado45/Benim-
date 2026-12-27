@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   BookOpen,
   ChevronRight,
@@ -8,6 +8,7 @@ import {
   LogOut,
   ShieldCheck,
   Smartphone,
+  Upload,
   Users,
   Wallet,
   Wrench,
@@ -15,6 +16,7 @@ import {
 import type { User } from 'firebase/auth';
 import { CaddeGsmLogo } from './CaddeGsmLogo';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { isAndroidNativeApk } from '../utils/runtimeEnv';
 import type { DealerSessionProfile } from '../types/dealerNetwork';
 import type { ModuleKey } from '../types/shop';
 import type { GmailSyncStatus } from '../utils/accountIsolation';
@@ -30,6 +32,8 @@ interface HomeDashboardProps {
   isCloudVerified: boolean;
   onGoogleSignIn: () => void;
   onSignOutGoogle: () => void;
+  onExportBackup: () => void;
+  onImportBackup: (file: File) => Promise<void>;
   onLogoutSession: () => void;
 }
 
@@ -111,10 +115,21 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   isCloudVerified,
   onGoogleSignIn,
   onSignOutGoogle,
+  onExportBackup,
+  onImportBackup,
   onLogoutSession,
 }) => {
+  const isAndroidApk = isAndroidNativeApk();
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await onImportBackup(file);
+  };
 
   return (
     <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-7 sm:pt-10 pb-10">
@@ -160,10 +175,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   Verileriniz yalnızca kendi Gmail hesabınıza özel olarak eşitlenir
                 </div>
               </div>
-              {syncStatus === 'synced' ? (
+              {syncStatus === 'synced' || isAndroidApk ? (
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 whitespace-nowrap">
                   <Cloud className="w-4 h-4 shrink-0" />
-                  Kişisel Gmail Senkron Aktif
+                  {isAndroidApk ? 'Kişisel Gmail Kasa Aktif' : 'Kişisel Gmail Senkron Aktif'}
                 </span>
               ) : (
                 <button
@@ -196,10 +211,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               {dealerProfile.email} · @{dealerProfile.username} · Kişisel İzole Alan
             </div>
           </div>
-          {syncStatus === 'synced' ? (
+          {syncStatus === 'synced' || isAndroidApk ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 whitespace-nowrap">
               <Cloud className="w-4 h-4 shrink-0" />
-              Kişisel Gmail Senkron Aktif
+              {isAndroidApk ? 'Kişisel Gmail Kasa Aktif' : 'Kişisel Gmail Senkron Aktif'}
             </span>
           ) : (
             <button
@@ -244,8 +259,15 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
       {/* Quiet Cloud Sync, Session Logout & Android App Install Strip below the fold */}
       <footer className="mt-8 pt-5 border-t border-slate-200/70 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
-        <div className="flex items-center gap-3 flex-wrap justify-center sm:justify-start">
-          {isCloudVerified && user ? (
+        <input
+          ref={backupInputRef}
+          type="file"
+          accept="application/json,.json"
+          onChange={handleBackupFileSelected}
+          className="hidden"
+        />
+        <div className="flex items-center gap-2.5 flex-wrap justify-center sm:justify-start">
+          {!isAndroidApk && isCloudVerified && user ? (
             <>
               <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
                 <Cloud className="w-4 h-4" />
@@ -259,7 +281,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 Gmail Ayır
               </button>
             </>
-          ) : syncStatus === 'email-mismatch' && mismatchedGoogleEmail ? (
+          ) : !isAndroidApk && syncStatus === 'email-mismatch' && mismatchedGoogleEmail ? (
             <button
               type="button"
               onClick={onGoogleSignIn}
@@ -268,7 +290,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               <Cloud className="w-4 h-4 text-amber-700" />
               Farklı Gmail ({mismatchedGoogleEmail}) — {boundEmail} ile Değiştir
             </button>
-          ) : (
+          ) : !isAndroidApk ? (
             <button
               type="button"
               onClick={onGoogleSignIn}
@@ -277,6 +299,27 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               <Cloud className="w-4 h-4 text-blue-700" />
               {boundEmail ? `${boundEmail} Senkronize Et` : 'Gmail Bulut Senkronizasyonu'}
             </button>
+          ) : null}
+
+          {boundEmail && (
+            <>
+              <button
+                type="button"
+                onClick={onExportBackup}
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 font-semibold transition-colors"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-700" />
+                Yedek İndir
+              </button>
+              <button
+                type="button"
+                onClick={() => backupInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 font-semibold transition-colors"
+              >
+                <Upload className="w-3.5 h-3.5 text-blue-700" />
+                Yedek Yükle
+              </button>
+            </>
           )}
         </div>
 

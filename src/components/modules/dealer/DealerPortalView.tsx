@@ -24,6 +24,7 @@ import {
   submitDealerListing,
 } from '../../../services/dealerNetworkApi';
 import { compressImageFile } from '../../../utils/photoStore';
+import { isAndroidNativeApk } from '../../../utils/runtimeEnv';
 import { formatTRY } from '../../../utils/shopLogic';
 import type {
   DealerSessionProfile,
@@ -372,7 +373,7 @@ export const DealerPortalView: React.FC<DealerPortalViewProps> = ({
             </p>
           </div>
 
-          {!googleUser?.email && (
+          {!isAndroidNativeApk() && !googleUser?.email && (
             <button
               type="button"
               onClick={onGoogleSignIn}
