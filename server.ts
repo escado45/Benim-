@@ -47,12 +47,74 @@ const VALID_CATEGORIES = [
   'Diğer',
 ] as const;
 
+const CAPACITOR_ALLOWED_ORIGINS = new Set([
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+  'ionic://localhost',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
+function getExtraAllowedOrigins(): Set<string> {
+  const raw = (process.env.ALLOWED_ORIGINS || '').trim();
+  const set = new Set<string>();
+  if (!raw) return set;
+  for (const part of raw.split(',')) {
+    const clean = part.trim().replace(/\/+$/, '');
+    if (clean) set.add(clean);
+  }
+  return set;
+}
+
+function isAllowedGatewayOrigin(origin: string | undefined, hostHeader: string | undefined): boolean {
+  if (!origin) return false;
+  const normalized = origin.trim().replace(/\/+$/, '');
+  if (CAPACITOR_ALLOWED_ORIGINS.has(normalized)) return true;
+  if (getExtraAllowedOrigins().has(normalized)) return true;
+  if (hostHeader) {
+    try {
+      const parsed = new URL(normalized);
+      if (parsed.host.toLowerCase() === hostHeader.trim().toLowerCase()) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
 
+  // Allowlisted CORS for cross-phone Android APK (Capacitor) <-> Gateway Server communication
+  app.use('/api', (req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+    if (origin && isAllowedGatewayOrigin(origin, host)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Device-Id');
+      res.setHeader('Access-Control-Max-Age', '86400');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      service: 'cadde-gsm-gateway',
+      version: '1.0',
+      serverTime: new Date().toISOString(),
+    });
   });
 
   app.use('/api/dealer-network', createDealerNetworkRouter());
@@ -286,14 +348,63 @@ async function startServer() {
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
-    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const enableHmr = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: hmrDisabled ? false : { server: httpServer },
+        ws: enableHmr ? undefined : false,
+        hmr: enableHmr ? { server: httpServer } : false,
       },
       appType: 'spa',
     });
+
+    if (!enableHmr) {
+      const noWsViteClient = `
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) { return url; }
+export class ErrorOverlay extends HTMLElement {}
+`;
+      app.get('/@vite/client', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(noWsViteClient);
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');

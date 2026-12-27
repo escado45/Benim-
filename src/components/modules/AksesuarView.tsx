@@ -23,6 +23,7 @@ import {
   validateAccessoryInput,
 } from '../../utils/shopLogic';
 import { compressImageFile } from '../../utils/photoStore';
+import { buildGatewayEndpoint } from '../../utils/gatewayConfig';
 import { matchAccessoryPhotoLocally } from '../../utils/localVisualMatch';
 import type { AccessoryCategory, AccessoryItem } from '../../types/shop';
 
@@ -156,7 +157,7 @@ export const AksesuarView: React.FC<AksesuarViewProps> = ({
       } | null = null;
 
       try {
-        const res = await fetch('/api/accessories/match-visual', {
+        const res = await fetch(buildGatewayEndpoint('/api/accessories/match-visual'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -224,7 +225,7 @@ export const AksesuarView: React.FC<AksesuarViewProps> = ({
     setIsAnalyzingPhoto(true);
     setAiAnalyzeNotice(null);
     try {
-      const res = await fetch('/api/accessories/analyze-photo', {
+      const res = await fetch(buildGatewayEndpoint('/api/accessories/analyze-photo'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ photoDataUrl: dataUrl }),

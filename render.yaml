@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: cadde-gsm-gateway
+    runtime: node
+    plan: starter
+    buildCommand: npm install --legacy-peer-deps && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+    disk:
+      name: cadde-gsm-data
+      mountPath: /var/data
+      sizeGB: 1

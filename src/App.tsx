@@ -21,6 +21,7 @@ import {
   checkDealerSession,
   executeClientRemoteWipe,
   fetchNetworkStatus,
+  resetGatewayBackendDetection,
 } from './services/dealerNetworkApi';
 import { signOutUser } from './firebase';
 import type {
@@ -207,6 +208,11 @@ function CaddeGsmShell() {
           setActiveModule('home');
         }}
         onSecurityEnforced={handleSecurityEnforced}
+        onGatewayChanged={() => {
+          resetGatewayBackendDetection();
+          setIsStatusLoading(true);
+          void loadStatus();
+        }}
       />
     );
   }

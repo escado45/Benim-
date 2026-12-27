@@ -48,7 +48,9 @@ interface AuthenticatedRequest extends Request {
   dealerRecord?: StoredDealerRecord;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), '.data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const STORE_FILE = path.resolve(DATA_DIR, 'dealer-network.json');
 
@@ -294,6 +296,19 @@ function requireDealer(req: AuthenticatedRequest, res: Response, next: NextFunct
 export function createDealerNetworkRouter(): express.Router {
   const router = express.Router();
 
+  // 0. Gateway Discovery & Connection Handshake (used by Android APK to verify live multi-phone gateway)
+  router.get('/gateway-info', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'cadde-gsm-gateway',
+      adminConfigured: isAdminConfigured(),
+      dealerCount: state.dealers.length,
+      maxDealers: MAX_DEALERS,
+      globalLock: state.settings.globalLock,
+      serverTime: new Date().toISOString(),
+    });
+  });
+
   // 1. Public Network Status (non-sensitive summary + device ban status for app launch guard)
   router.get('/status', (req, res) => {
     const deviceId =
@@ -335,6 +350,7 @@ export function createDealerNetworkRouter(): express.Router {
       ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.sendFile(resolved);
   });

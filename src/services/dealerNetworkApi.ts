@@ -10,6 +10,12 @@ import {
   StandaloneApiError,
   getStandaloneDealerEngine,
 } from './standaloneDealerNetwork';
+import {
+  GATEWAY_URL_STORAGE_KEY,
+  buildGatewayEndpoint,
+  getConfiguredGatewayUrl,
+  resolveGatewayPhotoUrl,
+} from '../utils/gatewayConfig';
 
 const DEVICE_ID_STORAGE_KEY = 'cadde_gsm_device_fingerprint_v1';
 
@@ -50,10 +56,14 @@ export function getOrCreateDeviceId(): string {
 export async function executeClientRemoteWipe(): Promise<void> {
   if (typeof window === 'undefined') return;
   const deviceId = getOrCreateDeviceId();
+  const savedGateway = getConfiguredGatewayUrl();
   try {
     window.localStorage.clear();
-    // Preserve device fingerprint so the banned device remains blocked on reload
+    // Preserve device fingerprint and gateway link so the banned device remains blocked on reload
     window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId);
+    if (savedGateway) {
+      window.localStorage.setItem(GATEWAY_URL_STORAGE_KEY, savedGateway);
+    }
     window.sessionStorage.clear();
   } catch {
     // Ignore storage errors
@@ -101,11 +111,30 @@ export async function executeClientRemoteWipe(): Promise<void> {
 }
 
 let useStandaloneBackend = false;
+let activeConnectionMode: 'gateway' | 'local' = 'gateway';
+
+export function resetGatewayBackendDetection(): void {
+  useStandaloneBackend = false;
+  activeConnectionMode = getConfiguredGatewayUrl() ? 'gateway' : 'local';
+}
+
+export function getActiveConnectionMode(): 'gateway' | 'local' {
+  return activeConnectionMode;
+}
 
 function isBundledNativeProtocol(): boolean {
   if (typeof window === 'undefined') return false;
   const proto = window.location.protocol;
   return proto === 'capacitor:' || proto === 'file:' || proto === 'ionic:';
+}
+
+function normalizeListingPhotos(listing: PublicDealerListing): PublicDealerListing {
+  return {
+    ...listing,
+    photos: Array.isArray(listing.photos)
+      ? listing.photos.map((p) => resolveGatewayPhotoUrl(p))
+      : [],
+  };
 }
 
 async function callStandalone<T>(
@@ -116,6 +145,7 @@ async function callStandalone<T>(
     body?: unknown;
   }
 ): Promise<T> {
+  activeConnectionMode = 'local';
   try {
     return await getStandaloneDealerEngine().handle<T>(path, {
       method: options.method,
@@ -142,7 +172,11 @@ async function apiFetch<T>(
     body?: unknown;
   } = {}
 ): Promise<T> {
-  if (useStandaloneBackend || isBundledNativeProtocol()) {
+  const configuredGateway = getConfiguredGatewayUrl();
+  const targetUrl = buildGatewayEndpoint(`/api/dealer-network${path}`);
+
+  // When a live Gateway Server URL is configured, ALWAYS talk directly to that server across phones!
+  if (!configuredGateway && (useStandaloneBackend || isBundledNativeProtocol())) {
     useStandaloneBackend = true;
     return callStandalone<T>(path, options);
   }
@@ -159,24 +193,39 @@ async function apiFetch<T>(
 
   let res: Response;
   try {
-    res = await fetch(`/api/dealer-network${path}`, {
+    res = await fetch(targetUrl, {
       method: options.method ?? 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
   } catch {
-    // No backend server reachable (e.g., standalone bundled Android APK) — switch to standalone engine
+    if (configuredGateway) {
+      throw new DealerApiError(
+        'Ağ Geçidi sunucusuna ulaşılamadı. İnternet bağlantınızı ve sunucu adresini kontrol edin.',
+        503,
+        'GATEWAY_UNREACHABLE'
+      );
+    }
+    // No backend server reachable (standalone bundled APK without gateway configured) — use local engine
     useStandaloneBackend = true;
     return callStandalone<T>(path, options);
   }
 
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
+    if (configuredGateway) {
+      throw new DealerApiError(
+        'Ağ Geçidi sunucusu geçersiz yanıt döndürdü. Sunucu adresini kontrol edin.',
+        502,
+        'GATEWAY_INVALID_RESPONSE'
+      );
+    }
     // Capacitor/static host returned HTML or 404 for /api/* — run standalone engine seamlessly
     useStandaloneBackend = true;
     return callStandalone<T>(path, options);
   }
 
+  activeConnectionMode = 'gateway';
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     throw new DealerApiError(
@@ -194,7 +243,7 @@ export async function fetchNetworkStatus(): Promise<NetworkStatusSummary> {
 
 export async function fetchPublicListings(): Promise<PublicDealerListing[]> {
   const res = await apiFetch<{ listings: PublicDealerListing[] }>('/public-listings');
-  return res.listings;
+  return res.listings.map(normalizeListingPhotos);
 }
 
 // --- Admin API (Bearer token kept strictly in JS/React memory) ---
@@ -240,7 +289,11 @@ export interface AdminDashboardPayload {
 }
 
 export async function fetchAdminDashboard(token: string): Promise<AdminDashboardPayload> {
-  return apiFetch<AdminDashboardPayload>('/admin/dashboard', { token });
+  const payload = await apiFetch<AdminDashboardPayload>('/admin/dashboard', { token });
+  return {
+    ...payload,
+    listings: Array.isArray(payload.listings) ? payload.listings.map(normalizeListingPhotos) : [],
+  };
 }
 
 export async function createDealerAccount(
@@ -405,7 +458,7 @@ export async function fetchDealerOwnListings(token: string): Promise<PublicDeale
   const res = await apiFetch<{ listings: PublicDealerListing[] }>('/dealer/my-listings', {
     token,
   });
-  return res.listings;
+  return res.listings.map(normalizeListingPhotos);
 }
 
 export async function submitDealerListing(
@@ -418,11 +471,12 @@ export async function submitDealerListing(
     photos: string[];
   }
 ): Promise<{ listing: PublicDealerListing }> {
-  return apiFetch<{ listing: PublicDealerListing }>('/dealer/listings', {
+  const res = await apiFetch<{ listing: PublicDealerListing }>('/dealer/listings', {
     method: 'POST',
     token,
     body: input,
   });
+  return { listing: normalizeListingPhotos(res.listing) };
 }
 
 export async function deleteDealerOwnListing(token: string, listingId: string): Promise<void> {

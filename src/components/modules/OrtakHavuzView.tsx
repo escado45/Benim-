@@ -9,6 +9,7 @@ import {
   Store,
 } from 'lucide-react';
 import { ModalSheet } from '../ModalSheet';
+import { GatewayConnectionBar } from '../GatewayConnectionBar';
 import { AdminControlView } from './dealer/AdminControlView';
 import { DealerPortalView } from './dealer/DealerPortalView';
 import {
@@ -112,7 +113,14 @@ export const OrtakHavuzView: React.FC<OrtakHavuzViewProps> = ({
   }
 
   return (
-    <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-6 pb-14">
+    <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-6 pb-14 space-y-5">
+      <GatewayConnectionBar
+        onGatewayChanged={() => {
+          setIsLoading(true);
+          void loadNetworkData();
+        }}
+      />
+
       {status.globalLock && (
         <div
           role="alert"

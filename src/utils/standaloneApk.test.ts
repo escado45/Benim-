@@ -10,6 +10,7 @@ import {
   computeVisualSimilarityScore,
 } from './localVisualMatch';
 import { isAndroidNativeApk, mapGoogleAuthError } from './runtimeEnv';
+import { resolveGatewayPhotoUrl, validateGatewayUrl } from './gatewayConfig';
 
 function createMemoryStorage(): StorageLike & { dump(): Record<string, string> } {
   const map = new Map<string, string>();
@@ -262,3 +263,57 @@ test('runtimeEnv: detects Android APK WebView accurately and maps Firebase Auth 
     /açılır pencereyi engelledi/
   );
 });
+
+test('gatewayConfig: enforces HTTPS, blocks ephemeral AI Studio preview hosts, and resolves photo URLs', () => {
+  // Normalizes bare domain to HTTPS origin without trailing slash
+  const okHttps = validateGatewayUrl('cadde-gsm-gateway.run.app/extra/path/');
+  assert.equal(okHttps.valid, true);
+  if (okHttps.valid) {
+    assert.equal(okHttps.normalized, 'https://cadde-gsm-gateway.run.app');
+  }
+
+  // Allows local dev over HTTP
+  const okLocal = validateGatewayUrl('http://localhost:3000/');
+  assert.equal(okLocal.valid, true);
+  if (okLocal.valid) {
+    assert.equal(okLocal.normalized, 'http://localhost:3000');
+  }
+
+  // Rejects insecure HTTP on non-localhost hosts
+  const errHttp = validateGatewayUrl('http://cadde-gsm.example.com');
+  assert.equal(errHttp.valid, false);
+
+  // Rejects ephemeral ais-pre / ais-dev preview URLs
+  const errPre = validateGatewayUrl(
+    'https://ais-pre-dfunb6pnl73dijkzw26qzs-797770952374.europe-west1.run.app/'
+  );
+  assert.equal(errPre.valid, false);
+  if (!errPre.valid) {
+    assert.match(errPre.error, /Publish/i);
+  }
+
+  const errDev = validateGatewayUrl(
+    'https://ais-dev-dfunb6pnl73dijkzw26qzs-797770952374.europe-west1.run.app'
+  );
+  assert.equal(errDev.valid, false);
+
+  // Resolves relative dealer photo API paths to the remote Gateway origin
+  assert.equal(
+    resolveGatewayPhotoUrl(
+      '/api/dealer-network/photos/item-123.jpg',
+      'https://cadde-gsm-gateway.run.app'
+    ),
+    'https://cadde-gsm-gateway.run.app/api/dealer-network/photos/item-123.jpg'
+  );
+
+  // Leaves data URLs and absolute URLs untouched
+  assert.equal(
+    resolveGatewayPhotoUrl(SAMPLE_JPEG, 'https://cadde-gsm-gateway.run.app'),
+    SAMPLE_JPEG
+  );
+  assert.equal(
+    resolveGatewayPhotoUrl('https://cdn.example.com/p.jpg', 'https://cadde-gsm-gateway.run.app'),
+    'https://cdn.example.com/p.jpg'
+  );
+});
+

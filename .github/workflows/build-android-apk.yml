@@ -4,8 +4,13 @@ on:
   push:
   workflow_dispatch:
     inputs:
+      gateway_url:
+        description: 'Canlı Ortak Havuz Ağ Geçidi HTTPS sunucu adresi (ör. https://cadde-gsm-xxxx.run.app)'
+        required: false
+        default: ''
+        type: string
       app_url:
-        description: 'İsteğe bağlı özel sunucu adresi (boş bırakın — uygulama APK içine gömülür)'
+        description: 'İsteğe bağlı özel WebView adresi (boş bırakın — uygulama APK içine gömülür)'
         required: false
         default: ''
         type: string
@@ -48,6 +53,8 @@ jobs:
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build web assets
+        env:
+          VITE_GATEWAY_URL: ${{ github.event.inputs.gateway_url || vars.GATEWAY_URL || '' }}
         run: npm run build
 
       - name: Install Capacitor Android builder
