@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ShieldAlert, WifiOff } from 'lucide-react';
+import { Lock, ShieldAlert, WifiOff } from 'lucide-react';
 import {
   AppEntryAuthGate,
   type AppLockdownState,
@@ -10,7 +10,6 @@ import { HomeDashboard } from './components/HomeDashboard';
 import { AksesuarView } from './components/modules/AksesuarView';
 import { CihazlarView } from './components/modules/CihazlarView';
 import { KasaView } from './components/modules/KasaView';
-import { OrtakHavuzView } from './components/modules/OrtakHavuzView';
 import { TeknikServisView } from './components/modules/TeknikServisView';
 import { VeresiyeView } from './components/modules/VeresiyeView';
 import { AdminControlView } from './components/modules/dealer/AdminControlView';
@@ -19,13 +18,18 @@ import { useShopData } from './hooks/useShopData';
 import {
   DealerApiError,
   checkDealerSession,
+  checkinDevice,
+  clearLocalWipeTombstone,
   executeClientRemoteWipe,
   fetchNetworkStatus,
+  isLocalWipeTombstoneActive,
   resetGatewayBackendDetection,
 } from './services/dealerNetworkApi';
 import { signOutUser } from './firebase';
 import type {
   DealerSessionProfile,
+  DeviceRestrictionPolicy,
+  DeviceSecurityDirective,
   NetworkStatusSummary,
 } from './types/dealerNetwork';
 import type { ModuleKey } from './types/shop';
@@ -38,14 +42,18 @@ const DEFAULT_NETWORK_STATUS: NetworkStatusSummary = {
   globalLockMessage: '',
   dealerCount: 0,
   maxDealers: 25,
+  deviceCount: 0,
+  onlineDeviceCount: 0,
   deviceBanned: false,
+  deviceStatus: 'active',
+  deviceRestriction: null,
 };
 
 function CaddeGsmShell() {
   const [activeModule, setActiveModule] = useState<ModuleKey>('home');
   const isOnline = useOnlineStatus();
 
-  // App-wide authentication tokens & bound emails kept strictly in React memory (never localStorage/sessionStorage)
+  // App-wide authentication tokens & bound emails kept strictly in React memory
   const [sessionRole, setSessionRole] = useState<'admin' | 'dealer' | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminEmail, setAdminEmail] = useState<string | null>(null);
@@ -53,9 +61,18 @@ function CaddeGsmShell() {
   const [dealerProfile, setDealerProfile] = useState<DealerSessionProfile | null>(null);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatusSummary>(DEFAULT_NETWORK_STATUS);
   const [isStatusLoading, setIsStatusLoading] = useState(true);
-  const [lockdownState, setLockdownState] = useState<AppLockdownState | null>(null);
+  const [lockdownState, setLockdownState] = useState<AppLockdownState | null>(() =>
+    isLocalWipeTombstoneActive()
+      ? {
+          type: 'wiped',
+          message:
+            'Bu cihazın APK erişimi yönetici tarafından uzaktan imha edildi ve kalıcı olarak engellendi.',
+        }
+      : null
+  );
+  const [activeRestriction, setActiveRestriction] = useState<DeviceRestrictionPolicy | null>(null);
+  const [restrictionAlert, setRestrictionAlert] = useState<string | null>(null);
 
-  // Strict per-account sync target: Admin -> Admin's own Gmail, Dealer -> Dealer's own Gmail
   const activeSyncEmail =
     sessionRole === 'admin'
       ? adminEmail
@@ -65,46 +82,14 @@ function CaddeGsmShell() {
 
   const shop = useShopData(activeSyncEmail);
 
-  const loadStatus = useCallback(async () => {
-    try {
-      const st = await fetchNetworkStatus();
-      setNetworkStatus(st);
-      if (st.deviceBanned) {
-        setSessionRole(null);
-        setAdminToken(null);
-        setAdminEmail(null);
-        setDealerToken(null);
-        setDealerProfile(null);
-        await executeClientRemoteWipe();
-        try {
-          await signOutUser();
-        } catch {
-          // Ignore auth sign-out errors
-        }
-        setLockdownState({
-          type: 'wiped',
-          message:
-            'Bu cihazın APK erişimi yönetici tarafından uzaktan imha edildi ve kalıcı olarak engellendi.',
-        });
-      }
-    } catch {
-      // Keep last known status when offline
-    } finally {
-      setIsStatusLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadStatus();
-  }, [loadStatus]);
-
   const handleSecurityEnforced = useCallback(
-    async (type: 'wiped' | 'locked' | 'kicked', message: string) => {
+    async (type: 'wiped' | 'banned' | 'locked' | 'kicked', message: string) => {
       setSessionRole(null);
       setAdminToken(null);
       setAdminEmail(null);
       setDealerToken(null);
       setDealerProfile(null);
+      setActiveRestriction(null);
       setActiveModule('home');
       try {
         await signOutUser();
@@ -112,58 +97,232 @@ function CaddeGsmShell() {
         // Ignore sign-out errors
       }
       if (type === 'wiped') {
-        await executeClientRemoteWipe();
-        setNetworkStatus((prev) => ({ ...prev, deviceBanned: true }));
+        await executeClientRemoteWipe(message);
+        setNetworkStatus((prev) => ({
+          ...prev,
+          deviceBanned: true,
+          deviceStatus: 'wiped',
+          deviceReason: message,
+        }));
+      } else if (type === 'banned') {
+        setNetworkStatus((prev) => ({
+          ...prev,
+          deviceBanned: true,
+          deviceStatus: 'banned',
+          deviceReason: message,
+        }));
       }
       setLockdownState({ type, message });
     },
     []
   );
 
-  // App-wide live security guard for active dealers across ALL modules
-  useEffect(() => {
-    if (sessionRole !== 'dealer' || !dealerToken) return;
+  const applyDirective = useCallback(
+    async (directive: DeviceSecurityDirective, currentRole: 'admin' | 'dealer' | null) => {
+      // Admin active session is never restricted/locked on their own phone
+      if (currentRole === 'admin') {
+        setActiveRestriction(null);
+        return;
+      }
 
-    const verifyActiveDealer = async () => {
-      try {
-        const res = await checkDealerSession(dealerToken);
-        setDealerProfile(res.dealer);
-      } catch (err) {
-        if (err instanceof DealerApiError) {
-          if (err.code === 'REMOTE_WIPED') {
-            await handleSecurityEnforced('wiped', err.message);
-            return;
-          }
-          if (err.code === 'DEALER_LOCKED' || err.code === 'GLOBAL_LOCKED') {
-            await handleSecurityEnforced('locked', err.message);
-            return;
-          }
-          if (err.code === 'SESSION_REVOKED' || err.status === 401) {
-            await handleSecurityEnforced(
-              'kicked',
-              err.message || 'Oturumunuz yönetici tarafından sonlandırıldı.'
+      if (directive.status === 'wiped' || directive.wipeRequested) {
+        await handleSecurityEnforced(
+          'wiped',
+          directive.reason ||
+            'Bu APK yönetici tarafından uzaktan imha edildi, yerel veriler silindi ve kalıcı olarak engellendi.'
+        );
+        return;
+      }
+
+      if (directive.status === 'banned') {
+        await handleSecurityEnforced(
+          'banned',
+          directive.reason ||
+            'Bu cihaz yönetici tarafından kalıcı olarak banlandı. Uygulamaya giriş engellendi.'
+        );
+        return;
+      }
+
+      // Server confirmed device is no longer wiped/banned -> clear any old tombstone
+      if (isLocalWipeTombstoneActive()) {
+        clearLocalWipeTombstone();
+        setLockdownState((prev) =>
+          prev?.type === 'wiped' || prev?.type === 'banned' ? null : prev
+        );
+      }
+
+      if (directive.globalLock && currentRole === 'dealer') {
+        await handleSecurityEnforced(
+          'locked',
+          directive.globalLockMessage || 'Sistem yönetici tarafından kilitlenmiştir.'
+        );
+        return;
+      }
+
+      if (directive.forceLogout && currentRole === 'dealer') {
+        await handleSecurityEnforced(
+          'kicked',
+          directive.reason || 'Oturumunuz yönetici tarafından sonlandırıldı.'
+        );
+        return;
+      }
+
+      if (directive.status === 'restricted' && directive.restriction) {
+        setActiveRestriction(directive.restriction);
+      } else {
+        setActiveRestriction(null);
+      }
+    },
+    [handleSecurityEnforced]
+  );
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const st = await fetchNetworkStatus();
+      setNetworkStatus(st);
+      if (sessionRole !== 'admin') {
+        if (st.deviceStatus === 'wiped') {
+          await handleSecurityEnforced(
+            'wiped',
+            st.deviceReason ||
+              'Bu cihazın APK erişimi yönetici tarafından uzaktan imha edildi ve kalıcı olarak engellendi.'
+          );
+        } else if (st.deviceStatus === 'banned' || st.deviceBanned) {
+          await handleSecurityEnforced(
+            'banned',
+            st.deviceReason || 'Bu cihaz yönetici tarafından banlandı.'
+          );
+        } else {
+          if (isLocalWipeTombstoneActive()) {
+            clearLocalWipeTombstone();
+            setLockdownState((prev) =>
+              prev?.type === 'wiped' || prev?.type === 'banned' ? null : prev
             );
+          }
+          setActiveRestriction(
+            st.deviceStatus === 'restricted' ? st.deviceRestriction ?? null : null
+          );
+        }
+      }
+    } catch {
+      // Keep last known status when offline
+    } finally {
+      setIsStatusLoading(false);
+    }
+  }, [handleSecurityEnforced, sessionRole]);
+
+  // Automatic Device Identity Check-In & Live Heartbeat whenever APK connects to the internet!
+  const performAutoCheckin = useCallback(async () => {
+    const activeToken =
+      sessionRole === 'admin' ? adminToken : sessionRole === 'dealer' ? dealerToken : null;
+    try {
+      const res = await checkinDevice(activeToken, activeSyncEmail);
+      if (res?.directive) {
+        await applyDirective(res.directive, sessionRole);
+      }
+    } catch {
+      // Offline or unreachable — will automatically retry on next online/heartbeat tick
+    }
+  }, [activeSyncEmail, adminToken, applyDirective, dealerToken, sessionRole]);
+
+  useEffect(() => {
+    void loadStatus();
+    void performAutoCheckin();
+  }, [loadStatus, performAutoCheckin]);
+
+  // Continuous live heartbeat (every 10s + on online / focus / visibility restore)
+  // Registers ANY phone running the APK as soon as it touches the internet & enforces remote commands immediately!
+  useEffect(() => {
+    const tick = async () => {
+      await performAutoCheckin();
+      if (sessionRole === 'dealer' && dealerToken) {
+        try {
+          const res = await checkDealerSession(dealerToken);
+          setDealerProfile(res.dealer);
+          if (res.deviceStatus === 'restricted') {
+            setActiveRestriction(res.restriction ?? null);
+          } else {
+            setActiveRestriction(null);
+          }
+        } catch (err) {
+          if (err instanceof DealerApiError) {
+            if (err.code === 'REMOTE_WIPED') {
+              await handleSecurityEnforced('wiped', err.message);
+              return;
+            }
+            if (err.code === 'DEVICE_BANNED') {
+              await handleSecurityEnforced('banned', err.message);
+              return;
+            }
+            if (err.code === 'DEALER_LOCKED' || err.code === 'GLOBAL_LOCKED') {
+              await handleSecurityEnforced('locked', err.message);
+              return;
+            }
+            if (err.code === 'SESSION_REVOKED' || err.status === 401) {
+              await handleSecurityEnforced(
+                'kicked',
+                err.message || 'Oturumunuz yönetici tarafından sonlandırıldı.'
+              );
+            }
           }
         }
       }
     };
 
     const interval = window.setInterval(() => {
-      void verifyActiveDealer();
-    }, 8000);
+      void tick();
+    }, 10_000);
 
-    const onFocusOrOnline = () => {
-      void verifyActiveDealer();
+    const onTrigger = () => {
+      if (document.visibilityState === 'hidden') return;
+      void tick();
+      void loadStatus();
     };
-    window.addEventListener('focus', onFocusOrOnline);
-    window.addEventListener('online', onFocusOrOnline);
+    window.addEventListener('focus', onTrigger);
+    window.addEventListener('online', onTrigger);
+    document.addEventListener('visibilitychange', onTrigger);
 
     return () => {
       window.clearInterval(interval);
-      window.removeEventListener('focus', onFocusOrOnline);
-      window.removeEventListener('online', onFocusOrOnline);
+      window.removeEventListener('focus', onTrigger);
+      window.removeEventListener('online', onTrigger);
+      document.removeEventListener('visibilitychange', onTrigger);
     };
-  }, [dealerToken, handleSecurityEnforced, sessionRole]);
+  }, [dealerToken, handleSecurityEnforced, loadStatus, performAutoCheckin, sessionRole]);
+
+  // If Admin blocks the module the dealer is currently viewing, immediately return to Home
+  useEffect(() => {
+    if (
+      sessionRole === 'dealer' &&
+      activeRestriction?.blockedModules?.includes(activeModule)
+    ) {
+      setActiveModule('home');
+      setRestrictionAlert('Bu modüle erişiminiz yönetici tarafından kısıtlandı.');
+      window.setTimeout(() => setRestrictionAlert(null), 4000);
+    }
+  }, [activeModule, activeRestriction, sessionRole]);
+
+  const isReadOnlyRestricted =
+    sessionRole === 'dealer' && Boolean(activeRestriction?.readOnly);
+
+  const guardWrite = useCallback(
+    <TArgs extends unknown[], TResult>(
+      fn: (...args: TArgs) => Promise<TResult>
+    ): ((...args: TArgs) => Promise<TResult>) => {
+      return async (...args: TArgs) => {
+        if (isReadOnlyRestricted) {
+          setRestrictionAlert(
+            activeRestriction?.reason ||
+              'Cihazınız yönetici tarafından salt okunur moda kısıtlandı. İşlem yapılamaz.'
+          );
+          window.setTimeout(() => setRestrictionAlert(null), 4000);
+          return undefined as TResult;
+        }
+        return fn(...args);
+      };
+    },
+    [activeRestriction?.reason, isReadOnlyRestricted]
+  );
 
   const handleLogoutSession = useCallback(() => {
     setSessionRole(null);
@@ -171,8 +330,8 @@ function CaddeGsmShell() {
     setAdminEmail(null);
     setDealerToken(null);
     setDealerProfile(null);
+    setActiveRestriction(null);
     setActiveModule('home');
-    // Sign out Firebase Google Auth on logout so the next user on this device never inherits a previous Gmail session
     void signOutUser().catch(() => undefined);
     void loadStatus();
   }, [loadStatus]);
@@ -189,10 +348,12 @@ function CaddeGsmShell() {
         onClearLockdown={() => setLockdownState(null)}
         onGoogleSignIn={(expectedEmail) => shop.handleGoogleSignIn(expectedEmail)}
         onAdminAuthenticated={(token, verifiedAdminEmail) => {
+          clearLocalWipeTombstone();
           setAdminToken(token);
           setAdminEmail(verifiedAdminEmail);
           setDealerToken(null);
           setDealerProfile(null);
+          setActiveRestriction(null);
           setLockdownState(null);
           setSessionRole('admin');
           setActiveModule('home');
@@ -212,6 +373,7 @@ function CaddeGsmShell() {
           resetGatewayBackendDetection();
           setIsStatusLoading(true);
           void loadStatus();
+          void performAutoCheckin();
         }}
       />
     );
@@ -223,8 +385,28 @@ function CaddeGsmShell() {
         activeModule={activeModule}
         isSyncing={shop.isSyncing}
         onNavigateHome={() => setActiveModule('home')}
-        onRefresh={() => void shop.refreshData()}
+        onRefresh={() => {
+          void shop.refreshData();
+          void loadStatus();
+          void performAutoCheckin();
+        }}
       />
+
+      {/* Live Admin Restriction Enforcement Banner for Restricted Devices */}
+      {sessionRole === 'dealer' && activeRestriction && (
+        <div role="alert" className="max-w-5xl w-full mx-auto px-4 sm:px-6 pt-3">
+          <div className="rounded-2xl bg-amber-50 border border-amber-300 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-950">
+            <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="font-extrabold">
+                Cihaz Yönetici Tarafından Kısıtlandı
+                {activeRestriction.readOnly ? ' (Salt Okunur Mod)' : ''}
+              </div>
+              <p className="mt-0.5 text-amber-900">{activeRestriction.reason}</p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Strict Cross-Account Gmail Mismatch Guard Banner */}
       {shop.syncStatus === 'email-mismatch' && shop.mismatchedGoogleEmail && (
@@ -251,13 +433,10 @@ function CaddeGsmShell() {
         </div>
       )}
 
-      {shop.errorBanner && (
-        <div
-          role="alert"
-          className="max-w-5xl w-full mx-auto px-4 sm:px-6 pt-3"
-        >
+      {(shop.errorBanner || restrictionAlert) && (
+        <div role="alert" className="max-w-5xl w-full mx-auto px-4 sm:px-6 pt-3">
           <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-2.5 text-xs font-semibold text-red-700">
-            {shop.errorBanner}
+            {restrictionAlert || shop.errorBanner}
           </div>
         </div>
       )}
@@ -265,12 +444,22 @@ function CaddeGsmShell() {
       <div className="flex-1">
         {activeModule === 'home' && (
           <HomeDashboard
-            onSelectModule={(mod) => setActiveModule(mod)}
+            onSelectModule={(mod) => {
+              if (sessionRole === 'dealer' && activeRestriction?.blockedModules?.includes(mod)) {
+                setRestrictionAlert('Bu modüle erişiminiz yönetici tarafından kısıtlandı.');
+                window.setTimeout(() => setRestrictionAlert(null), 4000);
+                return;
+              }
+              setActiveModule(mod);
+            }}
             sessionRole={sessionRole}
             boundEmail={shop.boundEmail}
             syncStatus={shop.syncStatus}
             mismatchedGoogleEmail={shop.mismatchedGoogleEmail}
             dealerProfile={dealerProfile}
+            deviceCount={networkStatus.deviceCount}
+            onlineDeviceCount={networkStatus.onlineDeviceCount}
+            activeRestriction={activeRestriction}
             user={shop.user}
             isCloudVerified={shop.isCloudVerified}
             onGoogleSignIn={() => void shop.handleGoogleSignIn(shop.boundEmail)}
@@ -300,8 +489,8 @@ function CaddeGsmShell() {
           <TeknikServisView
             repairs={shop.data.repairs}
             repairPhotos={shop.repairPhotos}
-            onAddRepair={shop.addRepair}
-            onDeleteRepair={shop.deleteRepair}
+            onAddRepair={guardWrite(shop.addRepair)}
+            onDeleteRepair={guardWrite(shop.deleteRepair)}
           />
         )}
 
@@ -309,49 +498,36 @@ function CaddeGsmShell() {
           <AksesuarView
             accessories={shop.data.accessories}
             accessoryPhotos={shop.accessoryPhotos}
-            onAddAccessory={shop.addAccessory}
-            onSellAccessory={shop.sellAccessory}
-            onAdjustStock={shop.adjustAccessoryStock}
-            onDeleteAccessory={shop.deleteAccessory}
+            onAddAccessory={guardWrite(shop.addAccessory)}
+            onSellAccessory={guardWrite(shop.sellAccessory)}
+            onAdjustStock={guardWrite(shop.adjustAccessoryStock)}
+            onDeleteAccessory={guardWrite(shop.deleteAccessory)}
           />
         )}
 
         {activeModule === 'cihazlar' && (
           <CihazlarView
             devices={shop.data.devices}
-            onAddDevice={shop.addDevice}
-            onUpdateStatus={shop.updateDeviceStatus}
-            onShareToPool={shop.shareDeviceToPool}
-            onDeleteDevice={shop.deleteDevice}
-          />
-        )}
-
-        {activeModule === 'ortak-havuz' && (
-          <OrtakHavuzView
-            googleUser={shop.user}
-            onGoogleSignIn={() => void shop.handleGoogleSignIn(shop.boundEmail)}
-            sessionRole={sessionRole}
-            adminToken={adminToken}
-            dealerToken={dealerToken}
-            dealerProfile={dealerProfile}
-            onSecurityEnforced={handleSecurityEnforced}
+            onAddDevice={guardWrite(shop.addDevice)}
+            onUpdateStatus={guardWrite(shop.updateDeviceStatus)}
+            onDeleteDevice={guardWrite(shop.deleteDevice)}
           />
         )}
 
         {activeModule === 'veresiye' && (
           <VeresiyeView
             credits={shop.data.credits}
-            onAddCredit={shop.addCredit}
-            onCollectPayment={shop.collectCreditPayment}
-            onDeleteCredit={shop.deleteCredit}
+            onAddCredit={guardWrite(shop.addCredit)}
+            onCollectPayment={guardWrite(shop.collectCreditPayment)}
+            onDeleteCredit={guardWrite(shop.deleteCredit)}
           />
         )}
 
         {activeModule === 'kasa' && (
           <KasaView
             entries={shop.data.cashEntries}
-            onAddEntry={shop.addCashEntry}
-            onDeleteEntry={shop.deleteCashEntry}
+            onAddEntry={guardWrite(shop.addCashEntry)}
+            onDeleteEntry={guardWrite(shop.deleteCashEntry)}
           />
         )}
       </div>

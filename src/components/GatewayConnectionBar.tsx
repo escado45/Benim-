@@ -123,10 +123,10 @@ export const GatewayConnectionBar: React.FC<GatewayConnectionBarProps> = ({
             <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
               <span>
                 {isConnectedToRemoteGateway
-                  ? 'Ortak Ağ Geçidi Aktif'
+                  ? 'Merkez Sunucu Bağlı'
                   : isSameOriginGateway
-                    ? 'Canlı Sunucu Bağlı'
-                    : 'Tek Telefon Modu — Ağ Geçidi Bağlı Değil'}
+                    ? 'Canlı Merkez Sunucu Aktif'
+                    : 'Tek Telefon Modu — Merkez Sunucu Bağlı Değil'}
               </span>
               {(isConnectedToRemoteGateway || isSameOriginGateway) && (
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -136,8 +136,8 @@ export const GatewayConnectionBar: React.FC<GatewayConnectionBarProps> = ({
               {isConnectedToRemoteGateway
                 ? savedUrl
                 : isSameOriginGateway
-                  ? 'Bayi ve yönetici telefonları bu sunucu üzerinden ortak senkronize olur'
-                  : 'Diğer telefonlarla ortak havuz ve uzaktan kontrol için Ağ Geçidi sunucu adresini bağlayın'}
+                  ? 'İnternete bağlanan tüm APK cihazları yönetici paneline otomatik düşer'
+                  : 'Diğer telefonların yönetici paneline otomatik düşmesi için sunucu adresini bağlayın'}
             </p>
           </div>
         </div>
@@ -174,9 +174,9 @@ export const GatewayConnectionBar: React.FC<GatewayConnectionBarProps> = ({
       {isOpen && (
         <form onSubmit={handleTestAndConnect} className="mt-3.5 pt-3.5 border-t border-slate-200/80 space-y-3" noValidate>
           <p className="text-[11px] text-slate-600 leading-relaxed">
-            Tüm yönetici ve bayi telefonlarının birbirine bağlı çalışması için yayınladığınız ortak sunucu adresini
-            (ör. <span className="font-mono font-semibold text-slate-800">https://cadde-gsm-....a.run.app</span>)
-            aşağıya girin ve <strong>Test Et ve Bağlan</strong> butonuna dokunun.
+            Bu APK&apos;yı kuran tüm telefonların internete bağlandığında yönetici hesabınıza otomatik düşmesi için
+            yayınladığınız sunucu adresini (ör. <span className="font-mono font-semibold text-slate-800">https://cadde-gsm-....a.run.app</span>)
+            girin ve <strong>Test Et ve Bağlan</strong> butonuna dokunun.
           </p>
 
           <div>

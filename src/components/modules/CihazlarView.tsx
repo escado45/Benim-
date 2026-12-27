@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Plus, Search, Share2, Trash2 } from 'lucide-react';
+import { CheckCircle2, Plus, Search, Trash2 } from 'lucide-react';
 import { ModalSheet } from '../ModalSheet';
 import {
   DEVICE_CONDITIONS,
@@ -30,7 +30,6 @@ interface CihazlarViewProps {
     nextStatus: DeviceStatus,
     options?: { recordSaleToCash?: boolean; paymentMethod?: PaymentMethod }
   ) => Promise<void>;
-  onShareToPool: (item: DeviceItem) => Promise<void>;
   onDeleteDevice: (id: string) => Promise<void>;
 }
 
@@ -44,7 +43,6 @@ export const CihazlarView: React.FC<CihazlarViewProps> = ({
   devices,
   onAddDevice,
   onUpdateStatus,
-  onShareToPool,
   onDeleteDevice,
 }) => {
   const [search, setSearch] = useState('');
@@ -246,28 +244,18 @@ export const CihazlarView: React.FC<CihazlarViewProps> = ({
                 <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     {item.status !== 'Satıldı' && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void onUpdateStatus(
-                              item,
-                              item.status === 'Stokta' ? 'Rezerve' : 'Stokta'
-                            )
-                          }
-                          className="min-h-[38px] px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold hover:bg-slate-200 transition-colors"
-                        >
-                          {item.status === 'Stokta' ? 'Rezerve Et' : 'Stoka Al'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void onShareToPool(item)}
-                          className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-lg bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition-colors"
-                        >
-                          <Share2 className="w-3.5 h-3.5" />
-                          Havuza Aktar
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void onUpdateStatus(
+                            item,
+                            item.status === 'Stokta' ? 'Rezerve' : 'Stokta'
+                          )
+                        }
+                        className="min-h-[38px] px-3 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold hover:bg-slate-200 transition-colors"
+                      >
+                        {item.status === 'Stokta' ? 'Rezerve Et' : 'Stoka Al'}
+                      </button>
                     )}
                   </div>
 

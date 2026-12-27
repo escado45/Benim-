@@ -3,33 +3,43 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
-  ALLOWED_IMAGE_MIME_TYPES,
   LoginRateLimiter,
   MAX_DEALERS,
-  MAX_PHOTO_BYTES,
   canAddDealer,
   constantTimeCompare,
-  filterPublicApprovedListings,
   hashSecret,
   isValidEmail,
   normalizeEmail,
   normalizeUsername,
   signSessionToken,
-  validateDealerProductInput,
   validateNewDealerInput,
   verifySecret,
   verifySessionToken,
 } from '../src/utils/dealerSecurity.ts';
+import {
+  formatIdentityCode,
+  isDeviceOnline,
+  parseUserAgentMetadata,
+  sanitizeDeviceId,
+} from '../src/utils/deviceIdentity.ts';
 import type {
   AdminDealerSummary,
   AuditLogEntry,
   DealerStatus,
+  DeviceControlStatus,
+  DevicePlatformType,
+  DeviceRestrictionPolicy,
+  DeviceSecurityDirective,
   NetworkSecuritySettings,
-  PublicDealerListing,
+  RegisteredDeviceIdentity,
 } from '../src/types/dealerNetwork.ts';
 
 interface StoredDealerRecord extends AdminDealerSummary {
   passwordHash: string;
+}
+
+interface StoredDeviceRecord extends Omit<RegisteredDeviceIdentity, 'isOnline'> {
+  kickCounter: number;
 }
 
 interface DealerNetworkState {
@@ -39,20 +49,28 @@ interface DealerNetworkState {
   settings: NetworkSecuritySettings;
   bannedDeviceIds: string[];
   dealers: StoredDealerRecord[];
-  listings: PublicDealerListing[];
+  devices: StoredDeviceRecord[];
   auditLogs: AuditLogEntry[];
 }
 
 interface AuthenticatedRequest extends Request {
   authRole?: 'admin' | 'dealer';
   dealerRecord?: StoredDealerRecord;
+  clientDeviceId?: string;
 }
 
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
   : path.resolve(process.cwd(), '.data');
-const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const STORE_FILE = path.resolve(DATA_DIR, 'dealer-network.json');
+const MAX_TRACKED_DEVICES = 500;
+const ALLOWED_RESTRICT_MODULES = new Set([
+  'teknik-servis',
+  'aksesuar',
+  'cihazlar',
+  'veresiye',
+  'kasa',
+]);
 
 const SIGNING_KEY = process.env.SESSION_SECRET
   ? crypto.createHash('sha256').update(process.env.SESSION_SECRET).digest()
@@ -63,7 +81,6 @@ const dealerRateLimiter = new LoginRateLimiter(5, 5 * 60 * 1000);
 
 function ensureDirs(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
 function defaultState(): DealerNetworkState {
@@ -73,13 +90,13 @@ function defaultState(): DealerNetworkState {
     adminSessionVersion: 1,
     settings: {
       globalLock: false,
-      globalLockMessage: 'Bayi ağı şu anda yönetici tarafından geçici olarak kilitlenmiştir.',
+      globalLockMessage: 'Tüm APK erişimi yönetici tarafından geçici olarak kilitlenmiştir.',
       globalSessionVersion: 1,
       maxDealers: MAX_DEALERS,
     },
     bannedDeviceIds: [],
     dealers: [],
-    listings: [],
+    devices: [],
     auditLogs: [],
   };
 }
@@ -109,7 +126,7 @@ function loadState(): DealerNetworkState {
       },
       bannedDeviceIds: Array.isArray(parsed.bannedDeviceIds) ? parsed.bannedDeviceIds : [],
       dealers: Array.isArray(parsed.dealers) ? parsed.dealers : [],
-      listings: Array.isArray(parsed.listings) ? parsed.listings : [],
+      devices: Array.isArray(parsed.devices) ? parsed.devices : [],
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
     };
   } catch {
@@ -135,12 +152,20 @@ function appendAudit(actor: string, action: string, target: string, details: str
     details: details.slice(0, 240),
     createdAt: new Date().toISOString(),
   };
-  state.auditLogs = [entry, ...state.auditLogs].slice(0, 150);
+  state.auditLogs = [entry, ...state.auditLogs].slice(0, 200);
 }
 
 function sanitizeDealer(d: StoredDealerRecord): AdminDealerSummary {
   const { passwordHash: _omitted, ...safe } = d;
   return safe;
+}
+
+function toPublicDeviceIdentity(d: StoredDeviceRecord): RegisteredDeviceIdentity {
+  const { kickCounter: _omitted, ...rest } = d;
+  return {
+    ...rest,
+    isOnline: isDeviceOnline(d.lastSeenAt),
+  };
 }
 
 function getEnvAdminPasscode(): string {
@@ -158,56 +183,269 @@ function extractBearerToken(req: Request): string | null {
   return header.slice(7).trim() || null;
 }
 
-function getClientKey(req: Request, suffix = ''): string {
-  const ip =
+function getClientIp(req: Request): string {
+  const raw =
     (typeof req.headers['x-forwarded-for'] === 'string'
       ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
       : undefined) ||
     req.socket.remoteAddress ||
-    'unknown';
+    'Bilinmiyor';
+  return raw.replace(/^::ffff:/, '').slice(0, 64);
+}
+
+function getClientKey(req: Request, suffix = ''): string {
+  const ip = getClientIp(req);
   return suffix ? `${ip}:${suffix}` : ip;
 }
 
-function savePhotoDataUrls(dataUrls: string[]): string[] {
-  ensureDirs();
-  const savedUrls: string[] = [];
-
-  for (const dataUrl of dataUrls) {
-    const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
-    if (!match || !ALLOWED_IMAGE_MIME_TYPES.has(match[1])) {
-      throw new Error('Geçersiz fotoğraf formatı.');
-    }
-    const mime = match[1];
-    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
-    const buf = Buffer.from(match[2], 'base64');
-    if (buf.length > MAX_PHOTO_BYTES) {
-      throw new Error('Fotoğraf boyutu sınırı aşıyor.');
-    }
-
-    const filename = `img_${crypto.randomUUID().replace(/-/g, '')}.${ext}`;
-    const resolved = path.resolve(UPLOADS_DIR, filename);
-    if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
-      throw new Error('Geçersiz dosya yolu.');
-    }
-    fs.writeFileSync(resolved, buf);
-    savedUrls.push(`/api/dealer-network/photos/${filename}`);
-  }
-
-  return savedUrls;
+function getRequestDeviceId(req: Request): string {
+  const fromHeader = sanitizeDeviceId(req.headers['x-device-id']);
+  if (fromHeader) return fromHeader;
+  const fromBody = sanitizeDeviceId(req.body?.deviceId);
+  return fromBody;
 }
 
-function removePhotoUrls(urls: string[]): void {
-  for (const u of urls) {
-    const match = u.match(/^\/api\/dealer-network\/photos\/([a-zA-Z0-9_-]+\.(jpg|png|webp))$/);
-    if (!match) continue;
-    const resolved = path.resolve(UPLOADS_DIR, match[1]);
-    if (!resolved.startsWith(UPLOADS_DIR + path.sep)) continue;
-    try {
-      if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
-    } catch {
-      // Ignore cleanup errors
+function safeStr(val: unknown, maxLen: number, fallback = ''): string {
+  if (typeof val !== 'string') return fallback;
+  return val.trim().slice(0, maxLen) || fallback;
+}
+
+function sanitizePlatform(val: unknown, fallback: DevicePlatformType): DevicePlatformType {
+  if (val === 'android-apk' || val === 'web-mobile' || val === 'web-desktop') {
+    return val;
+  }
+  return fallback;
+}
+
+function upsertDeviceIdentity(
+  req: Request,
+  opts: {
+    deviceId: string;
+    role?: 'admin' | 'dealer' | 'guest';
+    dealer?: StoredDealerRecord | null;
+    adminEmail?: string | null;
+    clientInfo?: Record<string, unknown>;
+  }
+): StoredDeviceRecord {
+  const now = new Date().toISOString();
+  const ipAddress = getClientIp(req);
+  const rawUa =
+    safeStr(opts.clientInfo?.userAgent, 240) ||
+    safeStr(req.headers['user-agent'], 240, 'Bilinmeyen İstemci');
+  const parsedUa = parseUserAgentMetadata(
+    rawUa,
+    opts.clientInfo?.platform === 'android-apk'
+  );
+
+  const platform = sanitizePlatform(opts.clientInfo?.platform, parsedUa.platform);
+  const deviceModel = safeStr(opts.clientInfo?.deviceModel, 64, parsedUa.deviceModel);
+  const osVersion = safeStr(opts.clientInfo?.osVersion, 32, parsedUa.osVersion);
+  const appVersion = safeStr(opts.clientInfo?.appVersion, 24, '2.0.0');
+  const screenResolution = safeStr(opts.clientInfo?.screenResolution, 24, '');
+  const timezone = safeStr(opts.clientInfo?.timezone, 48, 'Europe/Istanbul');
+  const language = safeStr(opts.clientInfo?.language, 16, 'tr-TR');
+
+  let existing = state.devices.find((d) => d.deviceId === opts.deviceId);
+  const isFirstSeen = !existing;
+
+  if (!existing) {
+    const initialBanned = state.bannedDeviceIds.includes(opts.deviceId);
+    existing = {
+      deviceId: opts.deviceId,
+      identityCode: formatIdentityCode(opts.deviceId),
+      role: 'guest',
+      displayName: 'Giriş Yapmamış Cihaz',
+      platform,
+      deviceModel,
+      osVersion,
+      appVersion,
+      screenResolution: screenResolution || 'Bilinmiyor',
+      timezone,
+      language,
+      ipAddress,
+      userAgent: rawUa,
+      status: initialBanned ? 'banned' : 'active',
+      statusReason: initialBanned
+        ? 'Bu cihaz yönetici tarafından kalıcı olarak engellendi.'
+        : undefined,
+      restriction: null,
+      firstSeenAt: now,
+      lastSeenAt: now,
+      checkinCount: 0,
+      kickCounter: 0,
+    };
+    state.devices = [existing, ...state.devices];
+
+    // Prune oldest non-banned guest records if cap exceeded
+    if (state.devices.length > MAX_TRACKED_DEVICES) {
+      const protectedDevices = state.devices.filter(
+        (d) => d.status === 'banned' || d.status === 'wiped' || d.role === 'admin'
+      );
+      const others = state.devices
+        .filter((d) => d.status !== 'banned' && d.status !== 'wiped' && d.role !== 'admin')
+        .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
+        .slice(0, Math.max(50, MAX_TRACKED_DEVICES - protectedDevices.length));
+      state.devices = [...protectedDevices, ...others];
     }
   }
+
+  existing.platform = platform;
+  existing.deviceModel = deviceModel;
+  existing.osVersion = osVersion;
+  existing.appVersion = appVersion;
+  if (screenResolution) existing.screenResolution = screenResolution;
+  if (timezone) existing.timezone = timezone;
+  if (language) existing.language = language;
+  existing.ipAddress = ipAddress;
+  existing.userAgent = rawUa;
+  existing.lastSeenAt = now;
+  existing.checkinCount += 1;
+
+  // Bind verified identity only from server-authenticated role/records
+  if (opts.role === 'admin') {
+    existing.role = 'admin';
+    existing.displayName = 'Yönetici (Tam Yetkili)';
+    existing.email = opts.adminEmail || state.adminEmail || existing.email;
+    existing.username = 'admin';
+    existing.dealerId = undefined;
+    existing.phone = undefined;
+  } else if (opts.role === 'dealer' && opts.dealer) {
+    existing.role = 'dealer';
+    existing.dealerId = opts.dealer.id;
+    existing.displayName = opts.dealer.dealerName;
+    existing.email = opts.dealer.email;
+    existing.username = opts.dealer.username;
+    existing.phone = opts.dealer.phone;
+  } else if (existing.role === 'guest') {
+    // Allow unauthenticated login screen email hint only as informational preview if valid email
+    const hintEmail = safeStr(opts.clientInfo?.claimedEmail, 120);
+    if (hintEmail && isValidEmail(hintEmail)) {
+      existing.email = normalizeEmail(hintEmail);
+    }
+  }
+
+  if (isFirstSeen) {
+    appendAudit(
+      'Cihaz Ağı',
+      'DEVICE_CONNECTED',
+      existing.identityCode,
+      `Yeni APK/cihaz bağlandı: ${existing.deviceModel} (${existing.osVersion}) · IP: ${ipAddress}`
+    );
+  }
+
+  return existing;
+}
+
+function buildDeviceDirective(
+  device: StoredDeviceRecord,
+  isAuthenticatedAdmin: boolean,
+  linkedDealer: StoredDealerRecord | null,
+  tokenValid: boolean
+): DeviceSecurityDirective {
+  const now = new Date().toISOString();
+
+  // Admin active session on their own device is never locked out by globalLock
+  if (isAuthenticatedAdmin) {
+    return {
+      deviceId: device.deviceId,
+      identityCode: device.identityCode,
+      status: 'active',
+      forceLogout: false,
+      wipeRequested: false,
+      restriction: null,
+      globalLock: state.settings.globalLock,
+      globalLockMessage: state.settings.globalLockMessage,
+      serverTime: now,
+    };
+  }
+
+  const isWiped =
+    device.status === 'wiped' ||
+    Boolean(linkedDealer && (linkedDealer.status === 'wiped' || linkedDealer.wipeRequested));
+
+  if (isWiped) {
+    return {
+      deviceId: device.deviceId,
+      identityCode: device.identityCode,
+      status: 'wiped',
+      forceLogout: true,
+      wipeRequested: true,
+      reason:
+        device.statusReason ||
+        'Bu APK yönetici tarafından uzaktan imha edildi, veriler silindi ve kalıcı olarak engellendi.',
+      restriction: null,
+      globalLock: state.settings.globalLock,
+      globalLockMessage: state.settings.globalLockMessage,
+      serverTime: now,
+    };
+  }
+
+  const isBanned =
+    device.status === 'banned' || state.bannedDeviceIds.includes(device.deviceId);
+
+  if (isBanned) {
+    return {
+      deviceId: device.deviceId,
+      identityCode: device.identityCode,
+      status: 'banned',
+      forceLogout: true,
+      wipeRequested: false,
+      reason:
+        device.statusReason ||
+        'Bu cihaz yönetici tarafından kalıcı olarak banlandı. Uygulamaya erişim engellendi.',
+      restriction: null,
+      globalLock: state.settings.globalLock,
+      globalLockMessage: state.settings.globalLockMessage,
+      serverTime: now,
+    };
+  }
+
+  if (state.settings.globalLock) {
+    return {
+      deviceId: device.deviceId,
+      identityCode: device.identityCode,
+      status: device.status,
+      forceLogout: true,
+      wipeRequested: false,
+      reason: state.settings.globalLockMessage,
+      restriction: device.restriction ?? null,
+      globalLock: true,
+      globalLockMessage: state.settings.globalLockMessage,
+      serverTime: now,
+    };
+  }
+
+  if (linkedDealer && linkedDealer.status === 'locked') {
+    return {
+      deviceId: device.deviceId,
+      identityCode: device.identityCode,
+      status: 'banned',
+      forceLogout: true,
+      wipeRequested: false,
+      reason: linkedDealer.lockReason || 'Hesabınız yönetici tarafından kilitlendi.',
+      restriction: null,
+      globalLock: false,
+      globalLockMessage: state.settings.globalLockMessage,
+      serverTime: now,
+    };
+  }
+
+  const forceLogout = !tokenValid && Boolean(device.sessionRevokedAt);
+
+  return {
+    deviceId: device.deviceId,
+    identityCode: device.identityCode,
+    status: device.status,
+    forceLogout,
+    wipeRequested: false,
+    reason: forceLogout
+      ? device.statusReason || 'Oturumunuz yönetici tarafından sonlandırıldı.'
+      : device.restriction?.reason || device.statusReason,
+    restriction: device.status === 'restricted' ? device.restriction ?? null : null,
+    globalLock: false,
+    globalLockMessage: state.settings.globalLockMessage,
+    serverTime: now,
+  };
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -222,6 +460,7 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
     return;
   }
   req.authRole = 'admin';
+  req.clientDeviceId = getRequestDeviceId(req);
   next();
 }
 
@@ -243,19 +482,28 @@ function requireDealer(req: AuthenticatedRequest, res: Response, next: NextFunct
     return;
   }
 
-  if (dealer.status === 'wiped' || dealer.wipeRequested) {
+  const deviceId = getRequestDeviceId(req);
+  const deviceRecord = deviceId ? state.devices.find((d) => d.deviceId === deviceId) : undefined;
+
+  if (dealer.status === 'wiped' || dealer.wipeRequested || deviceRecord?.status === 'wiped') {
     res.status(403).json({
-      error: 'Erişiminiz ve uygulama verileriniz yönetici tarafından uzaktan sıfırlandı.',
+      error:
+        deviceRecord?.statusReason ||
+        'Erişiminiz ve uygulama verileriniz yönetici tarafından uzaktan imha edildi.',
       code: 'REMOTE_WIPED',
     });
     return;
   }
 
-  const deviceHeader = typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : '';
-  if (deviceHeader && state.bannedDeviceIds.includes(deviceHeader)) {
+  if (
+    deviceRecord?.status === 'banned' ||
+    (deviceId && state.bannedDeviceIds.includes(deviceId))
+  ) {
     res.status(403).json({
-      error: 'Bu cihazın sisteme erişimi yönetici tarafından iptal edildi.',
-      code: 'REMOTE_WIPED',
+      error:
+        deviceRecord?.statusReason ||
+        'Bu cihaz yönetici tarafından kalıcı olarak banlandı.',
+      code: 'DEVICE_BANNED',
     });
     return;
   }
@@ -278,7 +526,9 @@ function requireDealer(req: AuthenticatedRequest, res: Response, next: NextFunct
 
   if (
     payload.gsv !== state.settings.globalSessionVersion ||
-    payload.sv !== dealer.sessionVersion
+    payload.sv !== dealer.sessionVersion ||
+    (deviceRecord?.sessionRevokedAt &&
+      Date.parse(deviceRecord.sessionRevokedAt) > (payload.iat ?? 0))
   ) {
     res.status(401).json({
       error: 'Oturumunuz yönetici tarafından sonlandırıldı. Lütfen tekrar giriş yapın.',
@@ -288,33 +538,45 @@ function requireDealer(req: AuthenticatedRequest, res: Response, next: NextFunct
   }
 
   dealer.lastSeenAt = new Date().toISOString();
+  if (deviceRecord) {
+    deviceRecord.lastSeenAt = dealer.lastSeenAt;
+  }
   req.authRole = 'dealer';
   req.dealerRecord = dealer;
+  req.clientDeviceId = deviceId;
   next();
 }
 
 export function createDealerNetworkRouter(): express.Router {
   const router = express.Router();
 
-  // 0. Gateway Discovery & Connection Handshake (used by Android APK to verify live multi-phone gateway)
+  // 0. Gateway Discovery & Connection Handshake
   router.get('/gateway-info', (_req, res) => {
+    const onlineCount = state.devices.filter((d) => isDeviceOnline(d.lastSeenAt)).length;
     res.json({
       ok: true,
       service: 'cadde-gsm-gateway',
       adminConfigured: isAdminConfigured(),
       dealerCount: state.dealers.length,
       maxDealers: MAX_DEALERS,
+      deviceCount: state.devices.length,
+      onlineDeviceCount: onlineCount,
       globalLock: state.settings.globalLock,
       serverTime: new Date().toISOString(),
     });
   });
 
-  // 1. Public Network Status (non-sensitive summary + device ban status for app launch guard)
+  // 1. Public Network Status + Device Security State
   router.get('/status', (req, res) => {
-    const deviceId =
-      typeof req.headers['x-device-id'] === 'string'
-        ? req.headers['x-device-id'].trim().slice(0, 64)
-        : '';
+    const deviceId = getRequestDeviceId(req);
+    const device = deviceId ? state.devices.find((d) => d.deviceId === deviceId) : undefined;
+    const isWiped = device?.status === 'wiped';
+    const isBanned =
+      isWiped ||
+      device?.status === 'banned' ||
+      Boolean(deviceId && state.bannedDeviceIds.includes(deviceId));
+    const onlineCount = state.devices.filter((d) => isDeviceOnline(d.lastSeenAt)).length;
+
     res.json({
       adminConfigured: isAdminConfigured(),
       adminEmailConfigured: Boolean(state.adminEmail),
@@ -323,39 +585,88 @@ export function createDealerNetworkRouter(): express.Router {
       globalLockMessage: state.settings.globalLockMessage,
       dealerCount: state.dealers.length,
       maxDealers: MAX_DEALERS,
-      deviceBanned: Boolean(deviceId && state.bannedDeviceIds.includes(deviceId)),
+      deviceCount: state.devices.length,
+      onlineDeviceCount: onlineCount,
+      deviceBanned: isBanned,
+      deviceStatus: isWiped
+        ? 'wiped'
+        : isBanned
+          ? 'banned'
+          : device?.status ?? 'active',
+      deviceReason: device?.statusReason || device?.restriction?.reason,
+      deviceRestriction: device?.status === 'restricted' ? device.restriction ?? null : null,
     });
   });
 
-  // 2. Public Approved Products Showcase (everyone can browse ONLY admin-approved products)
-  router.get('/public-listings', (_req, res) => {
-    const approved = filterPublicApprovedListings(state.listings);
-    res.json({ listings: approved });
-  });
-
-  // 3. Safe Confined Photo Serving
-  router.get('/photos/:filename', (req, res) => {
-    const filename = String(req.params.filename || '');
-    if (!/^[a-zA-Z0-9_-]+\.(jpg|png|webp)$/.test(filename)) {
-      res.status(400).json({ error: 'Geçersiz görsel adı.' });
+  // 2. Automatic Online APK / Client Identity Check-In & Live Security Directive Heartbeat
+  router.post('/device/checkin', (req, res) => {
+    const deviceId = getRequestDeviceId(req);
+    if (!deviceId) {
+      res.status(400).json({ error: 'Geçerli cihaz kimliği (X-Device-Id) gerekli.' });
       return;
     }
-    const resolved = path.resolve(UPLOADS_DIR, filename);
-    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Fotoğraf bulunamadı.' });
-      return;
+
+    const token = extractBearerToken(req);
+    let verifiedRole: 'admin' | 'dealer' | 'guest' = 'guest';
+    let linkedDealer: StoredDealerRecord | null = null;
+    let tokenValid = false;
+
+    if (token) {
+      const payload = verifySessionToken(token, SIGNING_KEY);
+      if (payload?.role === 'admin' && payload.sv === state.adminSessionVersion) {
+        verifiedRole = 'admin';
+        tokenValid = true;
+      } else if (payload?.role === 'dealer') {
+        const dealer = state.dealers.find((d) => d.id === payload.sub) ?? null;
+        if (dealer) {
+          linkedDealer = dealer;
+          const existingDev = state.devices.find((d) => d.deviceId === deviceId);
+          const revokedByDevice = Boolean(
+            existingDev?.sessionRevokedAt &&
+              Date.parse(existingDev.sessionRevokedAt) > (payload.iat ?? 0)
+          );
+          if (
+            payload.gsv === state.settings.globalSessionVersion &&
+            payload.sv === dealer.sessionVersion &&
+            !revokedByDevice &&
+            dealer.status === 'active'
+          ) {
+            verifiedRole = 'dealer';
+            tokenValid = true;
+            dealer.lastSeenAt = new Date().toISOString();
+            dealer.lastDeviceId = deviceId;
+          }
+        }
+      }
     }
-    const ext = path.extname(filename).toLowerCase();
-    const contentType =
-      ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.sendFile(resolved);
+
+    const clientInfo =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const device = upsertDeviceIdentity(req, {
+      deviceId,
+      role: verifiedRole,
+      dealer: linkedDealer,
+      adminEmail: verifiedRole === 'admin' ? state.adminEmail : null,
+      clientInfo,
+    });
+
+    // If linked dealer was not resolved via token, check if device previously belonged to a dealer
+    if (!linkedDealer && device.dealerId) {
+      linkedDealer = state.dealers.find((d) => d.id === device.dealerId) ?? null;
+    }
+
+    persistState();
+
+    const directive = buildDeviceDirective(
+      device,
+      verifiedRole === 'admin',
+      linkedDealer,
+      tokenValid
+    );
+    res.json({ ok: true, directive });
   });
 
-  // 4. First-Run One-Time Admin Gmail & Passcode Setup (locked permanently once configured or if ADMIN_PASSCODE env is set)
+  // 3. First-Run One-Time Admin Gmail & Passcode Setup
   router.post('/admin/setup', (req, res) => {
     if (isAdminConfigured()) {
       res.status(409).json({
@@ -377,6 +688,16 @@ export function createDealerNetworkRouter(): express.Router {
     state.adminEmail = email;
     state.adminPasscodeHash = hashSecret(passcode);
     state.adminSessionVersion = 1;
+
+    const deviceId = getRequestDeviceId(req);
+    if (deviceId) {
+      upsertDeviceIdentity(req, {
+        deviceId,
+        role: 'admin',
+        adminEmail: email,
+      });
+    }
+
     appendAudit(
       'Yönetici',
       'ADMIN_SETUP',
@@ -397,7 +718,7 @@ export function createDealerNetworkRouter(): express.Router {
     res.status(201).json({ token, adminEmail: state.adminEmail });
   });
 
-  // 5. Admin Login (rate-limited, server-side verified passcode + bound Gmail verification)
+  // 4. Admin Login
   router.post('/admin/login', (req, res) => {
     if (!isAdminConfigured()) {
       res.status(409).json({
@@ -425,8 +746,7 @@ export function createDealerNetworkRouter(): express.Router {
         ? verifySecret(passcode, state.adminPasscodeHash)
         : false;
 
-    const isEmailProvided = email.length > 0;
-    const isEmailValidFormat = isEmailProvided && isValidEmail(email);
+    const isEmailValidFormat = email.length > 0 && isValidEmail(email);
     const isEmailMatch =
       !state.adminEmail
         ? isEmailValidFormat
@@ -455,6 +775,20 @@ export function createDealerNetworkRouter(): express.Router {
       state.adminEmail = email;
     }
 
+    const deviceId = getRequestDeviceId(req);
+    if (deviceId) {
+      const dev = upsertDeviceIdentity(req, {
+        deviceId,
+        role: 'admin',
+        adminEmail: state.adminEmail,
+      });
+      // Admin recovery login clears any lock on the admin's own device
+      dev.status = 'active';
+      dev.statusReason = undefined;
+      dev.restriction = null;
+      state.bannedDeviceIds = state.bannedDeviceIds.filter((id) => id !== deviceId);
+    }
+
     adminRateLimiter.reset(key);
     appendAudit(
       'Yönetici',
@@ -476,25 +810,44 @@ export function createDealerNetworkRouter(): express.Router {
     res.json({ token, adminEmail: state.adminEmail });
   });
 
-  // 6. Dealer Login (requires dealer email + admin-issued username & password)
+  // 5. Dealer Login
   router.post('/dealer/login', (req, res) => {
     const email = typeof req.body?.email === 'string' ? normalizeEmail(req.body.email) : '';
     const username =
       typeof req.body?.username === 'string' ? normalizeUsername(req.body.username) : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim().slice(0, 64) : '';
+    const deviceId = getRequestDeviceId(req);
 
-    if (deviceId && state.bannedDeviceIds.includes(deviceId)) {
+    const existingDevice = deviceId
+      ? state.devices.find((d) => d.deviceId === deviceId)
+      : undefined;
+
+    if (existingDevice?.status === 'wiped') {
       res.status(403).json({
-        error: 'Bu cihaz yönetici tarafından kalıcı olarak sıfırlandı ve engellendi.',
+        error:
+          existingDevice.statusReason ||
+          'Bu APK yönetici tarafından uzaktan imha edildi ve kalıcı olarak engellendi.',
         code: 'REMOTE_WIPED',
+      });
+      return;
+    }
+
+    if (
+      existingDevice?.status === 'banned' ||
+      (deviceId && state.bannedDeviceIds.includes(deviceId))
+    ) {
+      res.status(403).json({
+        error:
+          existingDevice?.statusReason ||
+          'Bu cihaz yönetici tarafından kalıcı olarak banlandı.',
+        code: 'DEVICE_BANNED',
       });
       return;
     }
 
     if (state.settings.globalLock) {
       res.status(423).json({
-        error: state.settings.globalLockMessage || 'Bayi ağı şu anda yönetici tarafından kilitlidir.',
+        error: state.settings.globalLockMessage || 'Sistem şu anda yönetici tarafından kilitlidir.',
         code: 'GLOBAL_LOCKED',
       });
       return;
@@ -532,7 +885,7 @@ export function createDealerNetworkRouter(): express.Router {
 
     if (dealer.status === 'wiped' || dealer.wipeRequested) {
       res.status(403).json({
-        error: 'Bu bayi hesabı ve uygulama erişimi yönetici tarafından uzaktan sıfırlandı.',
+        error: 'Bu bayi hesabı ve uygulama erişimi yönetici tarafından uzaktan imha edildi.',
         code: 'REMOTE_WIPED',
       });
       return;
@@ -547,7 +900,15 @@ export function createDealerNetworkRouter(): express.Router {
     }
 
     dealerRateLimiter.reset(key);
-    if (deviceId) dealer.lastDeviceId = deviceId;
+    if (deviceId) {
+      dealer.lastDeviceId = deviceId;
+      const dev = upsertDeviceIdentity(req, {
+        deviceId,
+        role: 'dealer',
+        dealer,
+      });
+      dev.sessionRevokedAt = undefined;
+    }
     dealer.lastSeenAt = new Date().toISOString();
     appendAudit(dealer.dealerName, 'DEALER_LOGIN', dealer.username, `Giriş yapıldı (${dealer.email})`);
     persistState();
@@ -575,9 +936,12 @@ export function createDealerNetworkRouter(): express.Router {
     });
   });
 
-  // 7. Dealer Live Security Heartbeat
+  // 6. Dealer Live Security Heartbeat
   router.get('/dealer/session-check', requireDealer, (req: AuthenticatedRequest, res) => {
     const dealer = req.dealerRecord!;
+    const device = req.clientDeviceId
+      ? state.devices.find((d) => d.deviceId === req.clientDeviceId)
+      : undefined;
     res.json({
       ok: true,
       dealer: {
@@ -588,100 +952,24 @@ export function createDealerNetworkRouter(): express.Router {
         username: dealer.username,
         status: dealer.status,
       },
+      deviceStatus: device?.status ?? 'active',
+      restriction: device?.status === 'restricted' ? device.restriction ?? null : null,
     });
   });
 
-  // 8. Dealer Own Listings
-  router.get('/dealer/my-listings', requireDealer, (req: AuthenticatedRequest, res) => {
-    const dealer = req.dealerRecord!;
-    const mine = state.listings.filter((l) => l.dealerId === dealer.id);
-    res.json({ listings: mine });
-  });
-
-  // 9. Dealer Submit New Product (1-4 photos, concise description -> enters 'pending' for Admin approval)
-  router.post('/dealer/listings', requireDealer, (req: AuthenticatedRequest, res) => {
-    const dealer = req.dealerRecord!;
-    const title = typeof req.body?.title === 'string' ? req.body.title : '';
-    const price = Number(req.body?.price);
-    const description = typeof req.body?.description === 'string' ? req.body.description : '';
-    const contactPhone =
-      typeof req.body?.contactPhone === 'string' && req.body.contactPhone.trim()
-        ? req.body.contactPhone.trim()
-        : dealer.phone;
-    const photos = Array.isArray(req.body?.photos) ? req.body.photos : [];
-
-    const check = validateDealerProductInput({
-      title,
-      price,
-      description,
-      contactPhone,
-      photos,
-    });
-    if (!check.valid) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-
-    try {
-      const savedPhotos = savePhotoDataUrls(photos);
-      const now = new Date().toISOString();
-      const listing: PublicDealerListing = {
-        id: `prd_${crypto.randomBytes(6).toString('hex')}`,
-        dealerId: dealer.id,
-        dealerName: dealer.dealerName,
-        dealerEmail: dealer.email,
-        contactPhone: contactPhone.slice(0, 30),
-        title: title.trim(),
-        price: Math.round(price),
-        description: description.trim(),
-        photos: savedPhotos,
-        approvalStatus: 'pending',
-        sold: false,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      state.listings = [listing, ...state.listings];
-      appendAudit(
-        dealer.dealerName,
-        'PRODUCT_SUBMITTED',
-        listing.title,
-        `Onay kuyruğuna gönderildi (${savedPhotos.length} fotoğraf).`
-      );
-      persistState();
-
-      res.status(201).json({ listing });
-    } catch (error) {
-      res.status(400).json({
-        error: error instanceof Error ? error.message : 'Fotoğraflar kaydedilemedi.',
-      });
-    }
-  });
-
-  // 10. Dealer Delete Own Listing
-  router.delete('/dealer/listings/:id', requireDealer, (req: AuthenticatedRequest, res) => {
-    const dealer = req.dealerRecord!;
-    const id = String(req.params.id || '');
-    const target = state.listings.find((l) => l.id === id);
-    if (!target || target.dealerId !== dealer.id) {
-      res.status(404).json({ error: 'İlan bulunamadı veya yetkiniz yok.' });
-      return;
-    }
-    removePhotoUrls(target.photos);
-    state.listings = state.listings.filter((l) => l.id !== id);
-    appendAudit(dealer.dealerName, 'PRODUCT_DELETED', target.title, 'Bayi kendi ilanını sildi.');
-    persistState();
-    res.json({ ok: true });
-  });
-
   // ============================================================
-  // ADMIN CONTROL CENTER ROUTES (Strict Admin Token Required)
+  // ADMIN DEVICE IDENTITY & SECURITY CONTROL CENTER ROUTES
   // ============================================================
 
-  router.get('/admin/dashboard', requireAdmin, (_req, res) => {
+  router.get('/admin/dashboard', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const sortedDevices = [...state.devices]
+      .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))
+      .map(toPublicDeviceIdentity);
+
     res.json({
+      devices: sortedDevices,
+      currentAdminDeviceId: req.clientDeviceId || '',
       dealers: state.dealers.map(sanitizeDealer),
-      listings: state.listings,
       settings: state.settings,
       auditLogs: state.auditLogs,
       adminUsesEnv: Boolean(getEnvAdminPasscode()),
@@ -690,7 +978,262 @@ export function createDealerNetworkRouter(): express.Router {
     });
   });
 
-  // Update Admin's own bound Gmail sync address
+  // --- Device-Level Full Authority Controls ---
+
+  // Kick Device (Force immediate logout from system)
+  router.post('/admin/devices/:deviceId/kick', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const deviceId = sanitizeDeviceId(req.params.deviceId);
+    const device = state.devices.find((d) => d.deviceId === deviceId);
+    if (!device) {
+      res.status(404).json({ error: 'Cihaz kaydı bulunamadı.' });
+      return;
+    }
+    if (device.deviceId === req.clientDeviceId) {
+      res.status(400).json({ error: 'Kendi aktif yönetici cihazınızı sistemden atamazsınız.' });
+      return;
+    }
+
+    device.sessionRevokedAt = new Date().toISOString();
+    device.statusReason = 'Oturumunuz yönetici tarafından anında sistemden atıldı.';
+    device.kickCounter += 1;
+    if (device.dealerId) {
+      const dealer = state.dealers.find((d) => d.id === device.dealerId);
+      if (dealer) {
+        dealer.sessionVersion += 1;
+        dealer.updatedAt = new Date().toISOString();
+      }
+    }
+    appendAudit(
+      'Yönetici',
+      'DEVICE_KICKED',
+      `${device.displayName} (${device.identityCode})`,
+      `Cihaz oturumu anında sonlandırıldı · IP: ${device.ipAddress}`
+    );
+    persistState();
+    res.json({ device: toPublicDeviceIdentity(device) });
+  });
+
+  // Restrict Device (Read-only mode and/or blocked modules)
+  router.post('/admin/devices/:deviceId/restrict', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const deviceId = sanitizeDeviceId(req.params.deviceId);
+    const device = state.devices.find((d) => d.deviceId === deviceId);
+    if (!device) {
+      res.status(404).json({ error: 'Cihaz kaydı bulunamadı.' });
+      return;
+    }
+    if (device.deviceId === req.clientDeviceId) {
+      res.status(400).json({ error: 'Kendi aktif yönetici cihazınızı kısıtlayamazsınız.' });
+      return;
+    }
+
+    const readOnly = req.body?.readOnly !== false;
+    const rawBlocked = Array.isArray(req.body?.blockedModules) ? req.body.blockedModules : [];
+    const blockedModules = rawBlocked.filter(
+      (m: unknown): m is string => typeof m === 'string' && ALLOWED_RESTRICT_MODULES.has(m)
+    );
+    const reason = safeStr(
+      req.body?.reason,
+      180,
+      readOnly
+        ? 'Bu cihaz yönetici tarafından salt okunur moda kısıtlandı. Yeni kayıt, düzenleme ve silme kapalıdır.'
+        : 'Bu cihazın belirli modüllerine erişimi yönetici tarafından kısıtlandı.'
+    );
+
+    const policy: DeviceRestrictionPolicy = {
+      readOnly,
+      reason,
+      blockedModules,
+      updatedAt: new Date().toISOString(),
+    };
+    device.status = 'restricted';
+    device.statusReason = reason;
+    device.restriction = policy;
+
+    appendAudit(
+      'Yönetici',
+      'DEVICE_RESTRICTED',
+      `${device.displayName} (${device.identityCode})`,
+      `Kısıtlama uygulandı${readOnly ? ' (Salt Okunur)' : ''}${
+        blockedModules.length > 0 ? ` · Engelli Modüller: ${blockedModules.join(', ')}` : ''
+      }`
+    );
+    persistState();
+    res.json({ device: toPublicDeviceIdentity(device) });
+  });
+
+  // Remove Device Restrictions / Restore Active
+  router.post('/admin/devices/:deviceId/unrestrict', requireAdmin, (req, res) => {
+    const deviceId = sanitizeDeviceId(req.params.deviceId);
+    const device = state.devices.find((d) => d.deviceId === deviceId);
+    if (!device) {
+      res.status(404).json({ error: 'Cihaz kaydı bulunamadı.' });
+      return;
+    }
+    device.status = 'active';
+    device.statusReason = undefined;
+    device.restriction = null;
+    appendAudit(
+      'Yönetici',
+      'DEVICE_UNRESTRICTED',
+      `${device.displayName} (${device.identityCode})`,
+      'Cihaz üzerindeki tüm kısıtlamalar kaldırıldı.'
+    );
+    persistState();
+    res.json({ device: toPublicDeviceIdentity(device) });
+  });
+
+  // Ban Device (Permanently blocks login & app access on this device)
+  router.post('/admin/devices/:deviceId/ban', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const deviceId = sanitizeDeviceId(req.params.deviceId);
+    const device = state.devices.find((d) => d.deviceId === deviceId);
+    if (!device) {
+      res.status(404).json({ error: 'Cihaz kaydı bulunamadı.' });
+      return;
+    }
+    if (device.deviceId === req.clientDeviceId) {
+      res.status(400).json({ error: 'Kendi aktif yönetici cihazınızı banlayamazsınız.' });
+      return;
+    }
+
+    const reason = safeStr(
+      req.body?.reason,
+      180,
+      'Bu cihaz yönetici tarafından kalıcı olarak banlandı ve sisteme girişi engellendi.'
+    );
+    device.status = 'banned';
+    device.statusReason = reason;
+    device.restriction = null;
+    device.sessionRevokedAt = new Date().toISOString();
+    if (!state.bannedDeviceIds.includes(device.deviceId)) {
+      state.bannedDeviceIds.push(device.deviceId);
+    }
+    if (device.dealerId) {
+      const dealer = state.dealers.find((d) => d.id === device.dealerId);
+      if (dealer) {
+        dealer.status = 'locked';
+        dealer.lockReason = reason;
+        dealer.sessionVersion += 1;
+        dealer.updatedAt = new Date().toISOString();
+      }
+    }
+    appendAudit(
+      'Yönetici',
+      'DEVICE_BANNED',
+      `${device.displayName} (${device.identityCode})`,
+      `Cihaz kalıcı olarak banlandı · IP: ${device.ipAddress} · ${reason}`
+    );
+    persistState();
+    res.json({ device: toPublicDeviceIdentity(device) });
+  });
+
+  // Unban / Restore Device
+  router.post('/admin/devices/:deviceId/unban', requireAdmin, (req, res) => {
+    const deviceId = sanitizeDeviceId(req.params.deviceId);
+    const device = state.devices.find((d) => d.deviceId === deviceId);
+    if (!device) {
+      res.status(404).json({ error: 'Cihaz kaydı bulunamadı.' });
+      return;
+    }
+    device.status = 'active';
+    device.statusReason = undefined;
+    device.restriction = null;
+    device.sessionRevokedAt = undefined;
+    state.bannedDeviceIds = state.bannedDeviceIds.filter((id) => id !== device.deviceId);
+    if (device.dealerId) {
+      const dealer = state.dealers.find((d) => d.id === device.dealerId);
+      if (dealer && dealer.status !== 'active') {
+        dealer.status = 'active';
+        dealer.lockReason = undefined;
+        dealer.wipeRequested = false;
+        dealer.updatedAt = new Date().toISOString();
+      }
+    }
+    appendAudit(
+      'Yönetici',
+      'DEVICE_UNBANNED',
+      `${device.displayName} (${device.identityCode})`,
+      'Cihaz banı / imha kilidi kaldırıldı ve erişim tekrar açıldı.'
+    );
+    persistState();
+    res.json({ device: toPublicDeviceIdentity(device) });
+  });
+
+  // Remote APK Self-Destruct / Wipe Device Data + Permanent Ban
+  router.post('/admin/devices/:deviceId/wipe', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const deviceId = sanitizeDeviceId(req.params.deviceId);
+    const device = state.devices.find((d) => d.deviceId === deviceId);
+    if (!device) {
+      res.status(404).json({ error: 'Cihaz kaydı bulunamadı.' });
+      return;
+    }
+    if (device.deviceId === req.clientDeviceId) {
+      res.status(400).json({ error: 'Kendi aktif yönetici cihazınızı uzaktan imha edemezsiniz.' });
+      return;
+    }
+
+    const reason = safeStr(
+      req.body?.reason,
+      180,
+      'APK erişiminiz ve tüm yerel verileriniz yönetici tarafından uzaktan imha edildi ve kalıcı olarak engellendi.'
+    );
+    device.status = 'wiped';
+    device.statusReason = reason;
+    device.restriction = null;
+    device.sessionRevokedAt = new Date().toISOString();
+    if (!state.bannedDeviceIds.includes(device.deviceId)) {
+      state.bannedDeviceIds.push(device.deviceId);
+    }
+    if (device.dealerId) {
+      const dealer = state.dealers.find((d) => d.id === device.dealerId);
+      if (dealer) {
+        dealer.status = 'wiped';
+        dealer.wipeRequested = true;
+        dealer.lockReason = reason;
+        dealer.sessionVersion += 1;
+        dealer.updatedAt = new Date().toISOString();
+      }
+    }
+    appendAudit(
+      'Yönetici',
+      'DEVICE_REMOTE_APK_WIPE',
+      `${device.displayName} (${device.identityCode})`,
+      `Uzaktan APK imha, tüm yerel veri temizliği ve kalıcı ban komutu gönderildi · IP: ${device.ipAddress}`
+    );
+    persistState();
+    res.json({ device: toPublicDeviceIdentity(device) });
+  });
+
+  // Delete Device Identity Record from Roster
+  router.delete('/admin/devices/:deviceId', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const deviceId = sanitizeDeviceId(req.params.deviceId);
+    const device = state.devices.find((d) => d.deviceId === deviceId);
+    if (!device) {
+      res.status(404).json({ error: 'Cihaz kaydı bulunamadı.' });
+      return;
+    }
+    if (device.deviceId === req.clientDeviceId) {
+      res.status(400).json({ error: 'Aktif yönetici cihaz kaydını silemezsiniz.' });
+      return;
+    }
+    const keepBan = req.query.keepBan !== '0';
+    if (!keepBan) {
+      state.bannedDeviceIds = state.bannedDeviceIds.filter((id) => id !== device.deviceId);
+    }
+    state.devices = state.devices.filter((d) => d.deviceId !== device.deviceId);
+    appendAudit(
+      'Yönetici',
+      'DEVICE_RECORD_DELETED',
+      `${device.displayName} (${device.identityCode})`,
+      keepBan
+        ? 'Cihaz listeden kaldırıldı (varsa ban kaydı korundu).'
+        : 'Cihaz listeden ve engel listesinden tamamen silindi.'
+    );
+    persistState();
+    res.json({ ok: true });
+  });
+
+  // --- Admin Email & Passcode ---
+
   router.post('/admin/change-email', requireAdmin, (req, res) => {
     const nextEmail = typeof req.body?.email === 'string' ? normalizeEmail(req.body.email) : '';
     if (!isValidEmail(nextEmail)) {
@@ -709,7 +1252,8 @@ export function createDealerNetworkRouter(): express.Router {
     res.json({ adminEmail: state.adminEmail });
   });
 
-  // Create Dealer (Enforces hard 25-dealer cap)
+  // --- Dealer Accounts Management (2-Tab Login Accounts) ---
+
   router.post('/admin/dealers', requireAdmin, (req, res) => {
     if (!canAddDealer(state.dealers.length, MAX_DEALERS)) {
       res.status(409).json({
@@ -775,7 +1319,6 @@ export function createDealerNetworkRouter(): express.Router {
     res.status(201).json({ dealer: sanitizeDealer(record) });
   });
 
-  // Reset Dealer Password (re-hashes + invalidates active sessions)
   router.post('/admin/dealers/:id/reset-password', requireAdmin, (req, res) => {
     const dealer = state.dealers.find((d) => d.id === req.params.id);
     if (!dealer) {
@@ -795,27 +1338,33 @@ export function createDealerNetworkRouter(): express.Router {
     res.json({ dealer: sanitizeDealer(dealer) });
   });
 
-  // Remote Lock Dealer
   router.post('/admin/dealers/:id/lock', requireAdmin, (req, res) => {
     const dealer = state.dealers.find((d) => d.id === req.params.id);
     if (!dealer) {
       res.status(404).json({ error: 'Bayi bulunamadı.' });
       return;
     }
-    const reason =
-      typeof req.body?.reason === 'string' && req.body.reason.trim()
-        ? req.body.reason.trim().slice(0, 180)
-        : 'Hesabınız yönetici tarafından uzaktan kilitlendi.';
+    const reason = safeStr(
+      req.body?.reason,
+      180,
+      'Hesabınız yönetici tarafından uzaktan kilitlendi.'
+    );
     dealer.status = 'locked' as DealerStatus;
     dealer.lockReason = reason;
     dealer.sessionVersion += 1;
     dealer.updatedAt = new Date().toISOString();
+    for (const dev of state.devices) {
+      if (dev.dealerId === dealer.id) {
+        dev.status = 'banned';
+        dev.statusReason = reason;
+        dev.sessionRevokedAt = new Date().toISOString();
+      }
+    }
     appendAudit('Yönetici', 'DEALER_LOCKED', dealer.dealerName, reason);
     persistState();
     res.json({ dealer: sanitizeDealer(dealer) });
   });
 
-  // Unlock Dealer
   router.post('/admin/dealers/:id/unlock', requireAdmin, (req, res) => {
     const dealer = state.dealers.find((d) => d.id === req.params.id);
     if (!dealer) {
@@ -828,13 +1377,21 @@ export function createDealerNetworkRouter(): express.Router {
     if (dealer.lastDeviceId) {
       state.bannedDeviceIds = state.bannedDeviceIds.filter((id) => id !== dealer.lastDeviceId);
     }
+    for (const dev of state.devices) {
+      if (dev.dealerId === dealer.id) {
+        dev.status = 'active';
+        dev.statusReason = undefined;
+        dev.restriction = null;
+        dev.sessionRevokedAt = undefined;
+        state.bannedDeviceIds = state.bannedDeviceIds.filter((id) => id !== dev.deviceId);
+      }
+    }
     dealer.updatedAt = new Date().toISOString();
     appendAudit('Yönetici', 'DEALER_UNLOCKED', dealer.dealerName, 'Bayi kilidi kaldırıldı ve erişim yeniden açıldı.');
     persistState();
     res.json({ dealer: sanitizeDealer(dealer) });
   });
 
-  // Force Kick Dealer (invalidates active tokens immediately)
   router.post('/admin/dealers/:id/kick', requireAdmin, (req, res) => {
     const dealer = state.dealers.find((d) => d.id === req.params.id);
     if (!dealer) {
@@ -843,53 +1400,74 @@ export function createDealerNetworkRouter(): express.Router {
     }
     dealer.sessionVersion += 1;
     dealer.updatedAt = new Date().toISOString();
+    for (const dev of state.devices) {
+      if (dev.dealerId === dealer.id) {
+        dev.sessionRevokedAt = new Date().toISOString();
+        dev.statusReason = 'Oturumunuz yönetici tarafından anında sonlandırıldı.';
+      }
+    }
     appendAudit('Yönetici', 'DEALER_KICKED', dealer.dealerName, 'Aktif bayi oturumu anında sistemden atıldı.');
     persistState();
     res.json({ dealer: sanitizeDealer(dealer) });
   });
 
-  // Remote APK / App Wipe & Device Ban
   router.post('/admin/dealers/:id/wipe', requireAdmin, (req, res) => {
     const dealer = state.dealers.find((d) => d.id === req.params.id);
     if (!dealer) {
       res.status(404).json({ error: 'Bayi bulunamadı.' });
       return;
     }
+    const reason = 'Uygulama erişiminiz ve verileriniz yönetici tarafından uzaktan imha edildi ve kalıcı olarak engellendi.';
     dealer.status = 'wiped';
     dealer.wipeRequested = true;
-    dealer.lockReason = 'Uygulama erişiminiz yönetici tarafından uzaktan sıfırlandı ve iptal edildi.';
+    dealer.lockReason = reason;
     dealer.sessionVersion += 1;
     dealer.updatedAt = new Date().toISOString();
     if (dealer.lastDeviceId && !state.bannedDeviceIds.includes(dealer.lastDeviceId)) {
       state.bannedDeviceIds.push(dealer.lastDeviceId);
     }
+    for (const dev of state.devices) {
+      if (dev.dealerId === dealer.id || (dealer.lastDeviceId && dev.deviceId === dealer.lastDeviceId)) {
+        dev.status = 'wiped';
+        dev.statusReason = reason;
+        dev.restriction = null;
+        dev.sessionRevokedAt = new Date().toISOString();
+        if (!state.bannedDeviceIds.includes(dev.deviceId)) {
+          state.bannedDeviceIds.push(dev.deviceId);
+        }
+      }
+    }
     appendAudit(
       'Yönetici',
       'REMOTE_APK_WIPE',
       dealer.dealerName,
-      'Uzaktan APK/PWA veri sıfırlama, oturum iptali ve cihaz engelleme uygulandı.'
+      'Uzaktan APK imha, oturum iptali ve kalıcı cihaz banı uygulandı.'
     );
     persistState();
     res.json({ dealer: sanitizeDealer(dealer) });
   });
 
-  // Permanently Delete Dealer (frees up slot in 25-dealer limit & bans last known device by default)
   router.delete('/admin/dealers/:id', requireAdmin, (req, res) => {
     const dealer = state.dealers.find((d) => d.id === req.params.id);
     if (!dealer) {
       res.status(404).json({ error: 'Bayi bulunamadı.' });
       return;
     }
-    const removeListings = req.query.removeListings === '1';
     const banDevice = req.query.banDevice !== '0';
-    if (removeListings) {
-      for (const l of state.listings) {
-        if (l.dealerId === dealer.id) removePhotoUrls(l.photos);
-      }
-      state.listings = state.listings.filter((l) => l.dealerId !== dealer.id);
-    }
     if (banDevice && dealer.lastDeviceId && !state.bannedDeviceIds.includes(dealer.lastDeviceId)) {
       state.bannedDeviceIds.push(dealer.lastDeviceId);
+    }
+    for (const dev of state.devices) {
+      if (dev.dealerId === dealer.id) {
+        if (banDevice) {
+          dev.status = 'banned';
+          dev.statusReason = 'Bayi hesabı silindi ve cihaz erişimi kalıcı olarak engellendi.';
+          if (!state.bannedDeviceIds.includes(dev.deviceId)) {
+            state.bannedDeviceIds.push(dev.deviceId);
+          }
+        }
+        dev.dealerId = undefined;
+      }
     }
     state.dealers = state.dealers.filter((d) => d.id !== dealer.id);
     appendAudit(
@@ -902,10 +1480,17 @@ export function createDealerNetworkRouter(): express.Router {
     res.json({ ok: true });
   });
 
-  // Clear All Banned Device Fingerprints (Admin recovery)
+  // Clear All Banned Device Fingerprints
   router.post('/admin/banned-devices/clear', requireAdmin, (_req, res) => {
     const count = state.bannedDeviceIds.length;
     state.bannedDeviceIds = [];
+    for (const dev of state.devices) {
+      if (dev.status === 'banned' || dev.status === 'wiped') {
+        dev.status = 'active';
+        dev.statusReason = undefined;
+        dev.sessionRevokedAt = undefined;
+      }
+    }
     appendAudit(
       'Yönetici',
       'BANNED_DEVICES_CLEARED',
@@ -919,10 +1504,11 @@ export function createDealerNetworkRouter(): express.Router {
   // Global System Lock / Emergency Kill-Switch
   router.post('/admin/global-lock', requireAdmin, (req, res) => {
     const locked = Boolean(req.body?.locked);
-    const message =
-      typeof req.body?.message === 'string' && req.body.message.trim()
-        ? req.body.message.trim().slice(0, 200)
-        : 'Bayi ağı yönetici tarafından geçici olarak kilitlenmiştir.';
+    const message = safeStr(
+      req.body?.message,
+      200,
+      'Tüm APK erişimi yönetici tarafından geçici olarak kilitlenmiştir.'
+    );
     state.settings.globalLock = locked;
     state.settings.globalLockMessage = message;
     if (locked) {
@@ -931,22 +1517,29 @@ export function createDealerNetworkRouter(): express.Router {
     appendAudit(
       'Yönetici',
       locked ? 'GLOBAL_LOCK_ON' : 'GLOBAL_LOCK_OFF',
-      'Tüm Bayi Ağı',
+      'Tüm APK Cihazları',
       locked ? `Acil sistem kilidi aktif edildi: ${message}` : 'Genel sistem kilidi kaldırıldı.'
     );
     persistState();
     res.json({ settings: state.settings });
   });
 
-  // Kick ALL Active Dealers
-  router.post('/admin/kick-all', requireAdmin, (_req, res) => {
+  // Kick ALL Active Devices & Dealers
+  router.post('/admin/kick-all', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const now = new Date().toISOString();
     state.settings.globalSessionVersion += 1;
-    appendAudit('Yönetici', 'KICK_ALL_DEALERS', 'Tüm Bayiler', 'Tüm aktif bayi oturumları anında sistemden atıldı.');
+    for (const dev of state.devices) {
+      if (dev.deviceId !== req.clientDeviceId && dev.role !== 'admin') {
+        dev.sessionRevokedAt = now;
+        dev.statusReason = 'Tüm cihazların oturumları yönetici tarafından sonlandırıldı.';
+      }
+    }
+    appendAudit('Yönetici', 'KICK_ALL_DEVICES', 'Tüm Cihazlar', 'Tüm aktif cihaz ve bayi oturumları anında sistemden atıldı.');
     persistState();
     res.json({ settings: state.settings });
   });
 
-  // Change Admin Passcode (when not locked by process.env.ADMIN_PASSCODE)
+  // Change Admin Passcode
   router.post('/admin/change-passcode', requireAdmin, (req, res) => {
     if (getEnvAdminPasscode()) {
       res.status(409).json({
@@ -974,75 +1567,6 @@ export function createDealerNetworkRouter(): express.Router {
       SIGNING_KEY
     );
     res.json({ token });
-  });
-
-  // Listing Moderation: Approve -> goes live to everyone!
-  router.post('/admin/listings/:id/approve', requireAdmin, (req, res) => {
-    const listing = state.listings.find((l) => l.id === req.params.id);
-    if (!listing) {
-      res.status(404).json({ error: 'Ürün bulunamadı.' });
-      return;
-    }
-    const now = new Date().toISOString();
-    listing.approvalStatus = 'approved';
-    listing.rejectionReason = undefined;
-    listing.approvedAt = now;
-    listing.updatedAt = now;
-    appendAudit('Yönetici', 'PRODUCT_APPROVED', listing.title, `${listing.dealerName} ürünü onaylandı ve paylaşıma açıldı.`);
-    persistState();
-    res.json({ listing });
-  });
-
-  // Listing Moderation: Reject
-  router.post('/admin/listings/:id/reject', requireAdmin, (req, res) => {
-    const listing = state.listings.find((l) => l.id === req.params.id);
-    if (!listing) {
-      res.status(404).json({ error: 'Ürün bulunamadı.' });
-      return;
-    }
-    const reason =
-      typeof req.body?.reason === 'string' && req.body.reason.trim()
-        ? req.body.reason.trim().slice(0, 180)
-        : 'Yönetici tarafından onaylanmadı.';
-    listing.approvalStatus = 'rejected';
-    listing.rejectionReason = reason;
-    listing.updatedAt = new Date().toISOString();
-    appendAudit('Yönetici', 'PRODUCT_REJECTED', listing.title, reason);
-    persistState();
-    res.json({ listing });
-  });
-
-  // Toggle Sold status
-  router.post('/admin/listings/:id/toggle-sold', requireAdmin, (req, res) => {
-    const listing = state.listings.find((l) => l.id === req.params.id);
-    if (!listing) {
-      res.status(404).json({ error: 'Ürün bulunamadı.' });
-      return;
-    }
-    listing.sold = !listing.sold;
-    listing.updatedAt = new Date().toISOString();
-    appendAudit(
-      'Yönetici',
-      listing.sold ? 'PRODUCT_MARKED_SOLD' : 'PRODUCT_MARKED_AVAILABLE',
-      listing.title,
-      listing.sold ? 'Ürün satıldı olarak işaretlendi.' : 'Ürün tekrar satışa açıldı.'
-    );
-    persistState();
-    res.json({ listing });
-  });
-
-  // Admin Delete Listing
-  router.delete('/admin/listings/:id', requireAdmin, (req, res) => {
-    const listing = state.listings.find((l) => l.id === req.params.id);
-    if (!listing) {
-      res.status(404).json({ error: 'Ürün bulunamadı.' });
-      return;
-    }
-    removePhotoUrls(listing.photos);
-    state.listings = state.listings.filter((l) => l.id !== listing.id);
-    appendAudit('Yönetici', 'PRODUCT_DELETED', listing.title, 'Yönetici tarafından yayından kalıcı silindi.');
-    persistState();
-    res.json({ ok: true });
   });
 
   return router;

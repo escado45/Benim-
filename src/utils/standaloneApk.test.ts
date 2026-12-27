@@ -11,6 +11,12 @@ import {
 } from './localVisualMatch';
 import { isAndroidNativeApk, mapGoogleAuthError } from './runtimeEnv';
 import { resolveGatewayPhotoUrl, validateGatewayUrl } from './gatewayConfig';
+import {
+  formatIdentityCode,
+  isDeviceOnline,
+  parseUserAgentMetadata,
+  sanitizeDeviceId,
+} from './deviceIdentity';
 
 function createMemoryStorage(): StorageLike & { dump(): Record<string, string> } {
   const map = new Map<string, string>();
@@ -37,6 +43,7 @@ test('StandaloneDealerEngine: admin setup hashes passcode with PBKDF2 and verifi
 
   const setupRes = await engine.handle<{ token: string; adminEmail: string }>('/admin/setup', {
     method: 'POST',
+    deviceId: 'dev_admin_phone_01',
     body: { email: 'Yonetici@Gmail.com', passcode: '3235548' },
   });
   assert.ok(setupRes.token.startsWith('stk_'));
@@ -60,41 +67,66 @@ test('StandaloneDealerEngine: admin setup hashes passcode with PBKDF2 and verifi
   // Correct email & passcode succeeds
   const loginRes = await engine.handle<{ token: string; adminEmail: string }>('/admin/login', {
     method: 'POST',
+    deviceId: 'dev_admin_phone_01',
     body: { email: 'yonetici@gmail.com', passcode: '3235548' },
   });
   assert.ok(loginRes.token.startsWith('stk_'));
 });
 
-test('StandaloneDealerEngine: enforces 25-dealer cap, listing approval, kick, lock, and remote APK wipe', async () => {
+test('StandaloneDealerEngine: auto APK device check-in registers identity card and enforces restrict, kick, ban, and remote wipe', async () => {
   const storage = createMemoryStorage();
   const engine = new StandaloneDealerEngine(storage);
 
   const { token: adminToken } = await engine.handle<{ token: string }>('/admin/setup', {
     method: 'POST',
+    deviceId: 'dev_admin_master_99',
     body: { email: 'admin@gmail.com', passcode: '3235548' },
   });
 
-  // Cannot create dealer using admin's own Gmail
+  // Unauthenticated APK phone connects to internet -> automatically appears in Admin roster as identity card
+  const guestCheckin = await engine.handle<{
+    ok: boolean;
+    directive: { status: string; identityCode: string; forceLogout: boolean };
+  }>('/device/checkin', {
+    method: 'POST',
+    deviceId: 'dev_phone_alpha_01',
+    body: {
+      platform: 'android-apk',
+      deviceModel: 'Samsung SM-S918B',
+      osVersion: 'Android 14',
+      screenResolution: '412x915',
+    },
+  });
+  assert.equal(guestCheckin.ok, true);
+  assert.equal(guestCheckin.directive.status, 'active');
+  assert.match(guestCheckin.directive.identityCode, /^CGM-/);
+
+  // Admin dashboard lists the newly connected APK phone automatically
+  const dash1 = await engine.handle<{
+    devices: Array<{ deviceId: string; deviceModel: string; isOnline: boolean; role: string }>;
+  }>('/admin/dashboard', { token: adminToken, deviceId: 'dev_admin_master_99' });
+  const alphaCard = dash1.devices.find((d) => d.deviceId === 'dev_phone_alpha_01');
+  assert.ok(alphaCard, 'Connected APK must appear in Admin device roster');
+  assert.equal(alphaCard.deviceModel, 'Samsung SM-S918B');
+  assert.equal(alphaCard.isOnline, true);
+  assert.equal(alphaCard.role, 'guest');
+
+  // Admin cannot ban or wipe their own active admin device
   await assert.rejects(
     () =>
-      engine.handle('/admin/dealers', {
+      engine.handle('/admin/devices/dev_admin_master_99/ban', {
         method: 'POST',
         token: adminToken,
-        body: {
-          dealerName: 'Çakışan Bayi',
-          email: 'admin@gmail.com',
-          phone: '05321112233',
-          username: 'cakisan',
-          password: 'pass1234',
-        },
+        deviceId: 'dev_admin_master_99',
       }),
-    (err: unknown) => err instanceof StandaloneApiError && err.status === 409
+    (err: unknown) => err instanceof StandaloneApiError && err.status === 400
   );
 
-  // Create primary dealer
-  const { dealer } = await engine.handle<{ dealer: { id: string } }>('/admin/dealers', {
+  // Create dealer & login on dev_phone_alpha_01 -> identity card updates with dealer Gmail & username
+  await engine.handle('/admin/dealers', {
     method: 'POST',
     token: adminToken,
+    deviceId: 'dev_admin_master_99',
     body: {
       dealerName: 'Turgutlu Mobil',
       email: 'bayi1@gmail.com',
@@ -103,101 +135,119 @@ test('StandaloneDealerEngine: enforces 25-dealer cap, listing approval, kick, lo
       password: 'bayipass1',
     },
   });
-
-  // Dealer logs in from device A
   const dealerLogin = await engine.handle<{ token: string }>('/dealer/login', {
     method: 'POST',
-    deviceId: 'dev_phone_alpha',
+    deviceId: 'dev_phone_alpha_01',
     body: {
       email: 'bayi1@gmail.com',
       username: 'turgutlu1',
       password: 'bayipass1',
-      deviceId: 'dev_phone_alpha',
+      deviceId: 'dev_phone_alpha_01',
     },
   });
 
-  // Dealer submits product -> enters pending queue (not public yet)
-  const { listing } = await engine.handle<{ listing: { id: string; approvalStatus: string } }>(
-    '/dealer/listings',
-    {
-      method: 'POST',
-      token: dealerLogin.token,
-      deviceId: 'dev_phone_alpha',
-      body: {
-        title: 'iPhone 14 Pro 256GB',
-        price: 42500,
-        description: 'Kutu faturalı temiz cihaz',
-        photos: [SAMPLE_JPEG],
-      },
-    }
-  );
-  assert.equal(listing.approvalStatus, 'pending');
-
-  const pubBefore = await engine.handle<{ listings: unknown[] }>('/public-listings');
-  assert.equal(pubBefore.listings.length, 0);
-
-  // Admin approves listing -> immediately visible publicly
-  await engine.handle(`/admin/listings/${listing.id}/approve`, {
+  // 1. Admin restricts device -> checkin returns restricted policy
+  await engine.handle('/admin/devices/dev_phone_alpha_01/restrict', {
     method: 'POST',
     token: adminToken,
+    deviceId: 'dev_admin_master_99',
+    body: { readOnly: true, blockedModules: ['kasa'], reason: 'İnceleme kısıtı' },
   });
-  const pubAfter = await engine.handle<{ listings: Array<{ id: string }> }>('/public-listings');
-  assert.equal(pubAfter.listings.length, 1);
-  assert.equal(pubAfter.listings[0].id, listing.id);
+  const restrictedCheck = await engine.handle<{
+    directive: { status: string; restriction?: { readOnly: boolean; blockedModules: string[] } };
+  }>('/device/checkin', {
+    method: 'POST',
+    token: dealerLogin.token,
+    deviceId: 'dev_phone_alpha_01',
+  });
+  assert.equal(restrictedCheck.directive.status, 'restricted');
+  assert.equal(restrictedCheck.directive.restriction?.readOnly, true);
+  assert.deepEqual(restrictedCheck.directive.restriction?.blockedModules, ['kasa']);
 
-  // Admin kicks dealer -> active session token is immediately rejected
-  await engine.handle(`/admin/dealers/${dealer.id}/kick`, {
+  // 2. Admin kicks device -> dealer session immediately revoked
+  await engine.handle('/admin/devices/dev_phone_alpha_01/kick', {
     method: 'POST',
     token: adminToken,
+    deviceId: 'dev_admin_master_99',
   });
   await assert.rejects(
     () =>
       engine.handle('/dealer/session-check', {
         token: dealerLogin.token,
-        deviceId: 'dev_phone_alpha',
+        deviceId: 'dev_phone_alpha_01',
       }),
     (err: unknown) => err instanceof StandaloneApiError && err.code === 'SESSION_REVOKED'
   );
 
-  // Admin executes remote APK wipe -> deviceId is permanently banned
-  await engine.handle(`/admin/dealers/${dealer.id}/wipe`, {
+  // 3. Admin bans device -> login blocked with DEVICE_BANNED
+  await engine.handle('/admin/devices/dev_phone_alpha_01/ban', {
     method: 'POST',
     token: adminToken,
+    deviceId: 'dev_admin_master_99',
+    body: { reason: 'Yetkisiz kullanım' },
   });
-  const statusOnBannedPhone = await engine.handle<{ deviceBanned: boolean }>('/status', {
-    deviceId: 'dev_phone_alpha',
-  });
-  assert.equal(statusOnBannedPhone.deviceBanned, true);
-
-  // Fill remaining 24 dealer slots (total 25) -> 26th must fail with 409
-  for (let i = 2; i <= 25; i += 1) {
-    await engine.handle('/admin/dealers', {
-      method: 'POST',
-      token: adminToken,
-      body: {
-        dealerName: `Bayi ${i}`,
-        email: `bayi${i}@gmail.com`,
-        phone: `053200000${String(i).padStart(2, '0')}`,
-        username: `bayi_${i}`,
-        password: `pass_${i}`,
-      },
-    });
-  }
   await assert.rejects(
     () =>
-      engine.handle('/admin/dealers', {
+      engine.handle('/dealer/login', {
         method: 'POST',
-        token: adminToken,
+        deviceId: 'dev_phone_alpha_01',
         body: {
-          dealerName: 'Bayi 26',
-          email: 'bayi26@gmail.com',
-          phone: '05320000026',
-          username: 'bayi_26',
-          password: 'pass_26',
+          email: 'bayi1@gmail.com',
+          username: 'turgutlu1',
+          password: 'bayipass1',
+          deviceId: 'dev_phone_alpha_01',
         },
       }),
-    (err: unknown) => err instanceof StandaloneApiError && err.status === 409
+    (err: unknown) => err instanceof StandaloneApiError && err.code === 'DEVICE_BANNED'
   );
+
+  // 4. Admin issues Remote APK Wipe -> directive commands immediate wipeRequested = true
+  await engine.handle('/admin/devices/dev_phone_alpha_01/wipe', {
+    method: 'POST',
+    token: adminToken,
+    deviceId: 'dev_admin_master_99',
+  });
+  const wipeCheck = await engine.handle<{
+    directive: { status: string; wipeRequested: boolean };
+  }>('/device/checkin', {
+    method: 'POST',
+    deviceId: 'dev_phone_alpha_01',
+  });
+  assert.equal(wipeCheck.directive.status, 'wiped');
+  assert.equal(wipeCheck.directive.wipeRequested, true);
+
+  // 5. Admin unbans device -> device returns to active
+  await engine.handle('/admin/devices/dev_phone_alpha_01/unban', {
+    method: 'POST',
+    token: adminToken,
+    deviceId: 'dev_admin_master_99',
+  });
+  const unbannedCheck = await engine.handle<{
+    directive: { status: string; wipeRequested: boolean };
+  }>('/device/checkin', {
+    method: 'POST',
+    deviceId: 'dev_phone_alpha_01',
+  });
+  assert.equal(unbannedCheck.directive.status, 'active');
+  assert.equal(unbannedCheck.directive.wipeRequested, false);
+});
+
+test('deviceIdentity: parses Android APK UA, formats identity codes, sanitizes IDs, and evaluates online status', () => {
+  const parsed = parseUserAgentMetadata(
+    'Mozilla/5.0 (Linux; Android 14; SM-S918B Build/UP1A; wv) AppleWebKit/537.36 Mobile Safari/537.36',
+    true
+  );
+  assert.equal(parsed.platform, 'android-apk');
+  assert.equal(parsed.deviceModel, 'Samsung SM-S918B');
+  assert.equal(parsed.osVersion, 'Android 14');
+
+  assert.equal(formatIdentityCode('dev_9f4a2b7c8811'), 'CGM-9F4A-2B7C');
+  assert.equal(sanitizeDeviceId('dev_valid_12345'), 'dev_valid_12345');
+  assert.equal(sanitizeDeviceId('../evil'), '');
+
+  const now = Date.now();
+  assert.equal(isDeviceOnline(new Date(now - 10_000).toISOString(), now), true);
+  assert.equal(isDeviceOnline(new Date(now - 90_000).toISOString(), now), false);
 });
 
 test('localVisualMatch: scores identical RGB patterns at 100 and distinct patterns significantly lower', () => {

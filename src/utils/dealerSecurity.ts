@@ -1,15 +1,6 @@
 import crypto from 'node:crypto';
-import type { ProductApprovalStatus } from '../types/dealerNetwork';
 
 export const MAX_DEALERS = 25;
-export const MAX_PRODUCT_PHOTOS = 4;
-export const MAX_PHOTO_BYTES = 1_500_000; // ~1.5MB compressed JPEG/PNG/WebP
-
-export const ALLOWED_IMAGE_MIME_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-]);
 
 export interface ValidationOutcome {
   valid: boolean;
@@ -21,6 +12,7 @@ export interface SignedTokenPayload {
   sub: string;
   sv: number;
   gsv: number;
+  iat: number;
   exp: number;
 }
 
@@ -65,13 +57,15 @@ export function constantTimeCompare(a: string, b: string): boolean {
 }
 
 export function signSessionToken(
-  payload: Omit<SignedTokenPayload, 'exp'>,
+  payload: Omit<SignedTokenPayload, 'iat' | 'exp'>,
   signingKey: Buffer,
   ttlSeconds = 60 * 60 * 12
 ): string {
+  const nowMs = Date.now();
   const fullPayload: SignedTokenPayload = {
     ...payload,
-    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+    iat: nowMs,
+    exp: Math.floor(nowMs / 1000) + ttlSeconds,
   };
   const encoded = Buffer.from(JSON.stringify(fullPayload), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', signingKey).update(encoded).digest('base64url');
@@ -110,7 +104,10 @@ export function verifySessionToken(
     if (parsed.exp <= nowEpochSeconds) {
       return null;
     }
-    return parsed;
+    return {
+      ...parsed,
+      iat: typeof parsed.iat === 'number' ? parsed.iat : 0,
+    };
   } catch {
     return null;
   }
@@ -148,55 +145,6 @@ export function validateNewDealerInput(input: {
     return { valid: false, error: 'Bayi şifresi en az 4, en fazla 64 karakter olmalıdır.' };
   }
   return { valid: true };
-}
-
-export function validateDealerProductInput(input: {
-  title: string;
-  price: number;
-  description: string;
-  contactPhone?: string;
-  photos: string[];
-}): ValidationOutcome {
-  const title = input.title.trim();
-  if (title.length < 2 || title.length > 100) {
-    return { valid: false, error: 'Ürün başlığı 2 ile 100 karakter arasında olmalıdır.' };
-  }
-  if (!Number.isFinite(input.price) || input.price <= 0 || input.price > 10_000_000) {
-    return { valid: false, error: 'Geçerli bir fiyat girin.' };
-  }
-  const desc = input.description.trim();
-  if (desc.length < 3 || desc.length > 240) {
-    return { valid: false, error: 'Kısa ürün açıklaması 3 ile 240 karakter arasında olmalıdır.' };
-  }
-  if (input.contactPhone && input.contactPhone.trim().length > 30) {
-    return { valid: false, error: 'İletişim telefonu en fazla 30 karakter olabilir.' };
-  }
-  if (!Array.isArray(input.photos) || input.photos.length === 0) {
-    return { valid: false, error: 'En az 1 adet ürün fotoğrafı ekleyin.' };
-  }
-  if (input.photos.length > MAX_PRODUCT_PHOTOS) {
-    return { valid: false, error: `En fazla ${MAX_PRODUCT_PHOTOS} adet fotoğraf yükleyebilirsiniz.` };
-  }
-  for (const photo of input.photos) {
-    if (typeof photo !== 'string' || !photo.startsWith('data:image/')) {
-      return { valid: false, error: 'Geçersiz fotoğraf formatı.' };
-    }
-    const match = photo.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
-    if (!match || !ALLOWED_IMAGE_MIME_TYPES.has(match[1])) {
-      return { valid: false, error: 'Sadece JPEG, PNG veya WebP fotoğraflar kabul edilir.' };
-    }
-    const byteLength = Math.floor((match[2].length * 3) / 4);
-    if (byteLength > MAX_PHOTO_BYTES) {
-      return { valid: false, error: 'Her fotoğraf en fazla 1.5 MB boyutunda olmalıdır.' };
-    }
-  }
-  return { valid: true };
-}
-
-export function filterPublicApprovedListings<
-  T extends { approvalStatus: ProductApprovalStatus; sold?: boolean }
->(items: T[]): T[] {
-  return items.filter((item) => item.approvalStatus === 'approved');
 }
 
 export interface RateLimitEntry {

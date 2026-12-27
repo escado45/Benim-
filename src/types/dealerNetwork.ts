@@ -1,22 +1,65 @@
 export type DealerStatus = 'active' | 'locked' | 'wiped';
-export type ProductApprovalStatus = 'pending' | 'approved' | 'rejected';
+export type DeviceControlStatus = 'active' | 'restricted' | 'banned' | 'wiped';
+export type DevicePlatformType = 'android-apk' | 'web-mobile' | 'web-desktop';
 
-export interface PublicDealerListing {
-  id: string;
-  dealerId: string;
-  dealerName: string;
-  dealerEmail: string;
-  contactPhone: string;
-  title: string;
-  price: number;
-  description: string;
-  photos: string[];
-  approvalStatus: ProductApprovalStatus;
-  rejectionReason?: string;
-  sold: boolean;
-  createdAt: string;
+export interface DeviceRestrictionPolicy {
+  readOnly: boolean;
+  reason: string;
+  blockedModules: string[];
   updatedAt: string;
-  approvedAt?: string;
+}
+
+export interface RegisteredDeviceIdentity {
+  deviceId: string;
+  identityCode: string;
+  role: 'admin' | 'dealer' | 'guest';
+  dealerId?: string;
+  displayName: string;
+  email?: string;
+  username?: string;
+  phone?: string;
+  platform: DevicePlatformType;
+  deviceModel: string;
+  osVersion: string;
+  appVersion: string;
+  screenResolution: string;
+  timezone: string;
+  language: string;
+  ipAddress: string;
+  userAgent: string;
+  status: DeviceControlStatus;
+  statusReason?: string;
+  restriction?: DeviceRestrictionPolicy | null;
+  sessionRevokedAt?: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  checkinCount: number;
+  isOnline: boolean;
+}
+
+export interface DeviceCheckinClientInfo {
+  platform: DevicePlatformType;
+  deviceModel: string;
+  osVersion: string;
+  appVersion: string;
+  screenResolution: string;
+  timezone: string;
+  language: string;
+  userAgent: string;
+  claimedEmail?: string;
+}
+
+export interface DeviceSecurityDirective {
+  deviceId: string;
+  identityCode: string;
+  status: DeviceControlStatus;
+  forceLogout: boolean;
+  wipeRequested: boolean;
+  reason?: string;
+  restriction?: DeviceRestrictionPolicy | null;
+  globalLock: boolean;
+  globalLockMessage: string;
+  serverTime: string;
 }
 
 export interface AdminDealerSummary {
@@ -68,5 +111,10 @@ export interface NetworkStatusSummary {
   globalLockMessage: string;
   dealerCount: number;
   maxDealers: number;
+  deviceCount?: number;
+  onlineDeviceCount?: number;
   deviceBanned?: boolean;
+  deviceStatus?: DeviceControlStatus;
+  deviceReason?: string;
+  deviceRestriction?: DeviceRestrictionPolicy | null;
 }

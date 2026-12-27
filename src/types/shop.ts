@@ -3,7 +3,6 @@ export type ModuleKey =
   | 'teknik-servis'
   | 'aksesuar'
   | 'cihazlar'
-  | 'ortak-havuz'
   | 'veresiye'
   | 'kasa'
   | 'admin-panel';

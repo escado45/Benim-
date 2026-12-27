@@ -9,7 +9,6 @@ import {
   ShieldCheck,
   Smartphone,
   Upload,
-  Users,
   Wallet,
   Wrench,
 } from 'lucide-react';
@@ -17,7 +16,10 @@ import type { User } from 'firebase/auth';
 import { CaddeGsmLogo } from './CaddeGsmLogo';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { isAndroidNativeApk } from '../utils/runtimeEnv';
-import type { DealerSessionProfile } from '../types/dealerNetwork';
+import type {
+  DealerSessionProfile,
+  DeviceRestrictionPolicy,
+} from '../types/dealerNetwork';
 import type { ModuleKey } from '../types/shop';
 import type { GmailSyncStatus } from '../utils/accountIsolation';
 
@@ -28,6 +30,9 @@ interface HomeDashboardProps {
   syncStatus: GmailSyncStatus;
   mismatchedGoogleEmail: string | null;
   dealerProfile: DealerSessionProfile | null;
+  deviceCount?: number;
+  onlineDeviceCount?: number;
+  activeRestriction?: DeviceRestrictionPolicy | null;
   user: User | null;
   isCloudVerified: boolean;
   onGoogleSignIn: () => void;
@@ -76,15 +81,6 @@ const HOME_CARDS: HomeCardConfig[] = [
     hoverBorder: 'hover:border-indigo-200',
   },
   {
-    key: 'ortak-havuz',
-    label: 'Ortak Cihaz Havuzu',
-    icon: Users,
-    iconBg: 'bg-[#ECFDF5]',
-    iconColor: 'text-[#047857]',
-    cardBorder: 'border-[#A7F3D0]',
-    hoverBorder: 'hover:border-emerald-300',
-  },
-  {
     key: 'veresiye',
     label: 'Veresiye',
     icon: BookOpen,
@@ -111,6 +107,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   syncStatus,
   mismatchedGoogleEmail,
   dealerProfile,
+  deviceCount = 0,
+  onlineDeviceCount = 0,
+  activeRestriction = null,
   user,
   isCloudVerified,
   onGoogleSignIn,
@@ -133,7 +132,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
   return (
     <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-7 sm:pt-10 pb-10">
-      {/* Hero Brand Mark & Heading matching screenshot */}
+      {/* Hero Brand Mark & Heading */}
       <section className="flex flex-col items-center text-center">
         <CaddeGsmLogo size="lg" />
         <h1 className="mt-6 text-[26px] sm:text-[32px] font-extrabold tracking-[-0.02em] text-[#0F172A] leading-tight text-balance">
@@ -141,9 +140,9 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </h1>
       </section>
 
-      {/* Admin Direct Full-Authority Control Center Entry + Admin Own Gmail Sync Strip */}
+      {/* Admin Direct Full-Authority Device Identity & Security Control Center */}
       {sessionRole === 'admin' && (
-        <section aria-label="Yönetici Yetki Paneli" className="mt-6 space-y-3">
+        <section aria-label="Yönetici Cihaz ve Güvenlik Paneli" className="mt-6 space-y-3">
           <button
             type="button"
             onClick={() => onSelectModule('admin-panel')}
@@ -154,11 +153,17 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                 <ShieldCheck className="w-6 h-6 text-emerald-400" />
               </span>
               <div className="min-w-0">
-                <div className="text-sm sm:text-base font-extrabold truncate">
-                  Yönetici Kontrol Merkezi
+                <div className="text-sm sm:text-base font-extrabold truncate flex items-center gap-2">
+                  <span>Yönetici Cihaz &amp; Güvenlik Merkezi</span>
+                  {deviceCount > 0 && (
+                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-emerald-500/20 text-emerald-300 tabular-nums">
+                      {onlineDeviceCount > 0 ? `${onlineDeviceCount} Çevrimiçi · ` : ''}
+                      {deviceCount} Cihaz
+                    </span>
+                  )}
                 </div>
                 <div className="text-xs text-slate-300 truncate">
-                  Bayi ekle · Uzaktan imha · Sistemden at · Kilitle · Ürün onayla
+                  Bağlı APK kimlikleri · Kısıtla · Sistemden at · Banla · Uzaktan APK imha
                 </div>
               </div>
             </div>
@@ -231,26 +236,41 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </section>
       )}
 
-      {/* 6 Main Module Cards: 2x3 on mobile (matching screenshot), 3x2 on desktop */}
+      {/* 5 Core Module Cards */}
       <section aria-label="Ana Modüller" className="mt-6 sm:mt-8">
         <div className="grid grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
           {HOME_CARDS.map((card) => {
             const Icon = card.icon;
+            const isBlocked =
+              sessionRole !== 'admin' &&
+              Boolean(activeRestriction?.blockedModules?.includes(card.key));
             return (
               <button
                 key={card.key}
                 type="button"
+                disabled={isBlocked}
                 onClick={() => onSelectModule(card.key)}
-                className={`group flex flex-col items-center justify-center text-center min-h-[172px] sm:min-h-[188px] px-3 py-6 rounded-[24px] bg-white border ${card.cardBorder} ${card.hoverBorder} shadow-[0_2px_10px_rgba(15,23,42,0.04)] hover:shadow-[0_8px_22px_rgba(15,23,42,0.07)] active:scale-[0.985] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2`}
+                className={`group flex flex-col items-center justify-center text-center min-h-[172px] sm:min-h-[188px] px-3 py-6 rounded-[24px] bg-white border ${
+                  isBlocked
+                    ? 'border-amber-200 opacity-55 cursor-not-allowed'
+                    : `${card.cardBorder} ${card.hoverBorder} shadow-[0_2px_10px_rgba(15,23,42,0.04)] hover:shadow-[0_8px_22px_rgba(15,23,42,0.07)] active:scale-[0.985]`
+                } transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2`}
               >
                 <span
-                  className={`w-[58px] h-[58px] rounded-[18px] ${card.iconBg} flex items-center justify-center transition-transform duration-150 group-hover:scale-105`}
+                  className={`w-[58px] h-[58px] rounded-[18px] ${card.iconBg} flex items-center justify-center transition-transform duration-150 ${
+                    isBlocked ? '' : 'group-hover:scale-105'
+                  }`}
                 >
                   <Icon className={`w-7 h-7 ${card.iconColor}`} strokeWidth={2} />
                 </span>
                 <span className="mt-4 text-[15.5px] sm:text-[16.5px] font-bold text-[#0F172A] tracking-[-0.01em] leading-snug">
                   {card.label}
                 </span>
+                {isBlocked && (
+                  <span className="mt-1 text-[11px] font-bold text-amber-700">
+                    Yönetici Kısıtlı
+                  </span>
+                )}
               </button>
             );
           })}

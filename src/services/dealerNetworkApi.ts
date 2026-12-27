@@ -2,9 +2,12 @@ import type {
   AdminDealerSummary,
   AuditLogEntry,
   DealerSessionProfile,
+  DeviceControlStatus,
+  DeviceRestrictionPolicy,
+  DeviceSecurityDirective,
   NetworkSecuritySettings,
   NetworkStatusSummary,
-  PublicDealerListing,
+  RegisteredDeviceIdentity,
 } from '../types/dealerNetwork';
 import {
   StandaloneApiError,
@@ -14,10 +17,11 @@ import {
   GATEWAY_URL_STORAGE_KEY,
   buildGatewayEndpoint,
   getConfiguredGatewayUrl,
-  resolveGatewayPhotoUrl,
 } from '../utils/gatewayConfig';
+import { collectClientDeviceInfo } from '../utils/deviceIdentity';
 
 const DEVICE_ID_STORAGE_KEY = 'cadde_gsm_device_fingerprint_v1';
+const WIPE_TOMBSTONE_STORAGE_KEY = 'cadde_gsm_wiped_tombstone_v1';
 
 export class DealerApiError extends Error {
   status: number;
@@ -49,18 +53,45 @@ export function getOrCreateDeviceId(): string {
   }
 }
 
+export function isLocalWipeTombstoneActive(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return Boolean(window.localStorage.getItem(WIPE_TOMBSTONE_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+}
+
+export function clearLocalWipeTombstone(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(WIPE_TOMBSTONE_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 /**
- * Executes a client-side remote wipe when Admin revokes/wipes a dealer's APK/PWA access:
- * clears local storage data, CacheStorage caches, and unregisters service workers.
+ * Executes a client-side remote APK wipe when Admin issues remote self-destruct:
+ * clears all local storage vaults, caches, IndexedDB, and service workers,
+ * while preserving ONLY the device fingerprint, Gateway URL, and an offline wipe tombstone.
  */
-export async function executeClientRemoteWipe(): Promise<void> {
+export async function executeClientRemoteWipe(reason?: string): Promise<void> {
   if (typeof window === 'undefined') return;
   const deviceId = getOrCreateDeviceId();
   const savedGateway = getConfiguredGatewayUrl();
   try {
     window.localStorage.clear();
-    // Preserve device fingerprint and gateway link so the banned device remains blocked on reload
     window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId);
+    window.localStorage.setItem(
+      WIPE_TOMBSTONE_STORAGE_KEY,
+      JSON.stringify({
+        wipedAt: new Date().toISOString(),
+        reason:
+          reason ||
+          'Bu cihazın APK erişimi yönetici tarafından uzaktan imha edildi ve kalıcı olarak engellendi.',
+      })
+    );
     if (savedGateway) {
       window.localStorage.setItem(GATEWAY_URL_STORAGE_KEY, savedGateway);
     }
@@ -128,15 +159,6 @@ function isBundledNativeProtocol(): boolean {
   return proto === 'capacitor:' || proto === 'file:' || proto === 'ionic:';
 }
 
-function normalizeListingPhotos(listing: PublicDealerListing): PublicDealerListing {
-  return {
-    ...listing,
-    photos: Array.isArray(listing.photos)
-      ? listing.photos.map((p) => resolveGatewayPhotoUrl(p))
-      : [],
-  };
-}
-
 async function callStandalone<T>(
   path: string,
   options: {
@@ -175,7 +197,6 @@ async function apiFetch<T>(
   const configuredGateway = getConfiguredGatewayUrl();
   const targetUrl = buildGatewayEndpoint(`/api/dealer-network${path}`);
 
-  // When a live Gateway Server URL is configured, ALWAYS talk directly to that server across phones!
   if (!configuredGateway && (useStandaloneBackend || isBundledNativeProtocol())) {
     useStandaloneBackend = true;
     return callStandalone<T>(path, options);
@@ -206,7 +227,6 @@ async function apiFetch<T>(
         'GATEWAY_UNREACHABLE'
       );
     }
-    // No backend server reachable (standalone bundled APK without gateway configured) — use local engine
     useStandaloneBackend = true;
     return callStandalone<T>(path, options);
   }
@@ -220,7 +240,6 @@ async function apiFetch<T>(
         'GATEWAY_INVALID_RESPONSE'
       );
     }
-    // Capacitor/static host returned HTML or 404 for /api/* — run standalone engine seamlessly
     useStandaloneBackend = true;
     return callStandalone<T>(path, options);
   }
@@ -241,12 +260,27 @@ export async function fetchNetworkStatus(): Promise<NetworkStatusSummary> {
   return apiFetch<NetworkStatusSummary>('/status');
 }
 
-export async function fetchPublicListings(): Promise<PublicDealerListing[]> {
-  const res = await apiFetch<{ listings: PublicDealerListing[] }>('/public-listings');
-  return res.listings.map(normalizeListingPhotos);
+/**
+ * Automatically checks in this APK/browser device with the Gateway Server
+ * as soon as internet is available, registering its identity card in the Admin account
+ * and retrieving any active remote security directive (kick, restrict, ban, wipe).
+ */
+export async function checkinDevice(
+  token?: string | null,
+  claimedEmail?: string | null
+): Promise<{ ok: boolean; directive: DeviceSecurityDirective }> {
+  const clientInfo = collectClientDeviceInfo(claimedEmail);
+  return apiFetch<{ ok: boolean; directive: DeviceSecurityDirective }>('/device/checkin', {
+    method: 'POST',
+    token,
+    body: {
+      ...clientInfo,
+      deviceId: getOrCreateDeviceId(),
+    },
+  });
 }
 
-// --- Admin API (Bearer token kept strictly in JS/React memory) ---
+// --- Admin Auth & Dashboard ---
 export async function setupAdminPasscode(
   email: string,
   passcode: string
@@ -279,8 +313,9 @@ export async function changeAdminEmail(
 }
 
 export interface AdminDashboardPayload {
+  devices: RegisteredDeviceIdentity[];
+  currentAdminDeviceId: string;
   dealers: AdminDealerSummary[];
-  listings: PublicDealerListing[];
   settings: NetworkSecuritySettings;
   auditLogs: AuditLogEntry[];
   adminUsesEnv: boolean;
@@ -292,10 +327,85 @@ export async function fetchAdminDashboard(token: string): Promise<AdminDashboard
   const payload = await apiFetch<AdminDashboardPayload>('/admin/dashboard', { token });
   return {
     ...payload,
-    listings: Array.isArray(payload.listings) ? payload.listings.map(normalizeListingPhotos) : [],
+    devices: Array.isArray(payload.devices) ? payload.devices : [],
+    dealers: Array.isArray(payload.dealers) ? payload.dealers : [],
+    auditLogs: Array.isArray(payload.auditLogs) ? payload.auditLogs : [],
   };
 }
 
+// --- Admin Remote Device Controls (Full Authority) ---
+export async function kickConnectedDevice(token: string, deviceId: string): Promise<void> {
+  await apiFetch(`/admin/devices/${encodeURIComponent(deviceId)}/kick`, {
+    method: 'POST',
+    token,
+  });
+}
+
+export async function restrictConnectedDevice(
+  token: string,
+  deviceId: string,
+  options: { readOnly?: boolean; blockedModules?: string[]; reason?: string }
+): Promise<void> {
+  await apiFetch(`/admin/devices/${encodeURIComponent(deviceId)}/restrict`, {
+    method: 'POST',
+    token,
+    body: options,
+  });
+}
+
+export async function unrestrictConnectedDevice(token: string, deviceId: string): Promise<void> {
+  await apiFetch(`/admin/devices/${encodeURIComponent(deviceId)}/unrestrict`, {
+    method: 'POST',
+    token,
+  });
+}
+
+export async function banConnectedDevice(
+  token: string,
+  deviceId: string,
+  reason?: string
+): Promise<void> {
+  await apiFetch(`/admin/devices/${encodeURIComponent(deviceId)}/ban`, {
+    method: 'POST',
+    token,
+    body: { reason },
+  });
+}
+
+export async function unbanConnectedDevice(token: string, deviceId: string): Promise<void> {
+  await apiFetch(`/admin/devices/${encodeURIComponent(deviceId)}/unban`, {
+    method: 'POST',
+    token,
+  });
+}
+
+export async function wipeConnectedDeviceApk(
+  token: string,
+  deviceId: string,
+  reason?: string
+): Promise<void> {
+  await apiFetch(`/admin/devices/${encodeURIComponent(deviceId)}/wipe`, {
+    method: 'POST',
+    token,
+    body: { reason },
+  });
+}
+
+export async function deleteConnectedDeviceRecord(
+  token: string,
+  deviceId: string,
+  keepBan = true
+): Promise<void> {
+  await apiFetch(
+    `/admin/devices/${encodeURIComponent(deviceId)}?keepBan=${keepBan ? '1' : '0'}`,
+    {
+      method: 'DELETE',
+      token,
+    }
+  );
+}
+
+// --- Admin Dealer Account Controls ---
 export async function createDealerAccount(
   token: string,
   input: {
@@ -358,18 +468,11 @@ export async function wipeDealerApkAccess(token: string, dealerId: string): Prom
   });
 }
 
-export async function deleteDealerAccount(
-  token: string,
-  dealerId: string,
-  removeListings = false
-): Promise<void> {
-  await apiFetch(
-    `/admin/dealers/${encodeURIComponent(dealerId)}${removeListings ? '?removeListings=1' : ''}`,
-    {
-      method: 'DELETE',
-      token,
-    }
-  );
+export async function deleteDealerAccount(token: string, dealerId: string): Promise<void> {
+  await apiFetch(`/admin/dealers/${encodeURIComponent(dealerId)}`, {
+    method: 'DELETE',
+    token,
+  });
 }
 
 export async function setGlobalNetworkLock(
@@ -398,40 +501,7 @@ export async function clearBannedDevices(token: string): Promise<void> {
   });
 }
 
-export async function approveListing(token: string, listingId: string): Promise<void> {
-  await apiFetch(`/admin/listings/${encodeURIComponent(listingId)}/approve`, {
-    method: 'POST',
-    token,
-  });
-}
-
-export async function rejectListing(
-  token: string,
-  listingId: string,
-  reason?: string
-): Promise<void> {
-  await apiFetch(`/admin/listings/${encodeURIComponent(listingId)}/reject`, {
-    method: 'POST',
-    token,
-    body: { reason },
-  });
-}
-
-export async function toggleListingSold(token: string, listingId: string): Promise<void> {
-  await apiFetch(`/admin/listings/${encodeURIComponent(listingId)}/toggle-sold`, {
-    method: 'POST',
-    token,
-  });
-}
-
-export async function deleteAdminListing(token: string, listingId: string): Promise<void> {
-  await apiFetch(`/admin/listings/${encodeURIComponent(listingId)}`, {
-    method: 'DELETE',
-    token,
-  });
-}
-
-// --- Dealer API (Bearer token kept strictly in JS/React memory) ---
+// --- Dealer Auth ---
 export async function loginDealer(input: {
   email: string;
   username: string;
@@ -448,40 +518,18 @@ export async function loginDealer(input: {
 
 export async function checkDealerSession(
   token: string
-): Promise<{ ok: boolean; dealer: DealerSessionProfile }> {
-  return apiFetch<{ ok: boolean; dealer: DealerSessionProfile }>('/dealer/session-check', {
-    token,
-  });
-}
-
-export async function fetchDealerOwnListings(token: string): Promise<PublicDealerListing[]> {
-  const res = await apiFetch<{ listings: PublicDealerListing[] }>('/dealer/my-listings', {
-    token,
-  });
-  return res.listings.map(normalizeListingPhotos);
-}
-
-export async function submitDealerListing(
-  token: string,
-  input: {
-    title: string;
-    price: number;
-    description: string;
-    contactPhone?: string;
-    photos: string[];
-  }
-): Promise<{ listing: PublicDealerListing }> {
-  const res = await apiFetch<{ listing: PublicDealerListing }>('/dealer/listings', {
-    method: 'POST',
-    token,
-    body: input,
-  });
-  return { listing: normalizeListingPhotos(res.listing) };
-}
-
-export async function deleteDealerOwnListing(token: string, listingId: string): Promise<void> {
-  await apiFetch(`/dealer/listings/${encodeURIComponent(listingId)}`, {
-    method: 'DELETE',
+): Promise<{
+  ok: boolean;
+  dealer: DealerSessionProfile;
+  deviceStatus?: DeviceControlStatus;
+  restriction?: DeviceRestrictionPolicy | null;
+}> {
+  return apiFetch<{
+    ok: boolean;
+    dealer: DealerSessionProfile;
+    deviceStatus?: DeviceControlStatus;
+    restriction?: DeviceRestrictionPolicy | null;
+  }>('/dealer/session-check', {
     token,
   });
 }

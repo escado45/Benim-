@@ -30,7 +30,7 @@ import type {
 } from '../types/dealerNetwork';
 
 export interface AppLockdownState {
-  type: 'wiped' | 'locked' | 'kicked';
+  type: 'wiped' | 'banned' | 'locked' | 'kicked';
   message: string;
 }
 
@@ -46,7 +46,10 @@ interface AppEntryAuthGateProps {
   ) => Promise<{ ok: boolean; email?: string; error?: string }>;
   onAdminAuthenticated: (token: string, adminEmail: string) => void;
   onDealerAuthenticated: (token: string, dealer: DealerSessionProfile) => void;
-  onSecurityEnforced: (type: 'wiped' | 'locked' | 'kicked', message: string) => Promise<void>;
+  onSecurityEnforced: (
+    type: 'wiped' | 'banned' | 'locked' | 'kicked',
+    message: string
+  ) => Promise<void>;
   onGatewayChanged: () => void;
 }
 
@@ -236,6 +239,10 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
           await onSecurityEnforced('wiped', err.message);
           return;
         }
+        if (err.code === 'DEVICE_BANNED') {
+          await onSecurityEnforced('banned', err.message);
+          return;
+        }
         if (err.code === 'DEALER_LOCKED' || err.code === 'GLOBAL_LOCKED') {
           await onSecurityEnforced('locked', err.message);
           return;
@@ -250,15 +257,20 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
   };
 
   const isPermanentlyWiped =
-    lockdownState?.type === 'wiped' || Boolean(networkStatus.deviceBanned);
+    lockdownState?.type === 'wiped' || networkStatus.deviceStatus === 'wiped';
+  const isPermanentlyBanned =
+    !isPermanentlyWiped &&
+    (lockdownState?.type === 'banned' ||
+      networkStatus.deviceStatus === 'banned' ||
+      Boolean(networkStatus.deviceBanned));
 
-  // --- Permanent Remote APK Destruction / Device Ban Screen ---
-  if (isPermanentlyWiped && !adminRecoveryOpen) {
+  // --- Permanent Remote APK Destruction or Device Ban Screen ---
+  if ((isPermanentlyWiped || isPermanentlyBanned) && !adminRecoveryOpen) {
     return (
       <div className="min-h-dvh bg-[#F8FAFC] flex items-center justify-center px-4 py-10">
         <div
           role="alert"
-          data-lockdown-type="wiped"
+          data-lockdown-type={isPermanentlyWiped ? 'wiped' : 'banned'}
           className="w-full max-w-md rounded-3xl bg-white border border-red-200 p-7 text-center shadow-sm space-y-5"
         >
           <div className="w-16 h-16 rounded-2xl bg-red-600 text-white mx-auto flex items-center justify-center">
@@ -266,15 +278,22 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
           </div>
           <div>
             <h1 className="text-xl font-extrabold text-slate-900">
-              APK Erişimi Uzaktan İmha Edildi
+              {isPermanentlyWiped
+                ? 'APK Erişimi Uzaktan İmha Edildi'
+                : 'Cihaz Yönetici Tarafından Banlandı'}
             </h1>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
               {lockdownState?.message ||
-                'Bu cihazın uygulama erişimi yönetici tarafından uzaktan sıfırlandı ve kalıcı olarak engellendi. Uygulama bu cihazda kullanılamaz.'}
+                networkStatus.deviceReason ||
+                (isPermanentlyWiped
+                  ? 'Bu cihazın uygulama erişimi yönetici tarafından uzaktan sıfırlandı ve kalıcı olarak engellendi. Uygulama bu cihazda kullanılamaz.'
+                  : 'Bu cihazın sisteme girişi yönetici tarafından banlandı. Yönetici izni olmadan uygulama kullanılamaz.')}
             </p>
           </div>
           <div className="rounded-2xl bg-red-50 border border-red-100 px-4 py-3 text-xs font-semibold text-red-700">
-            Yerel önbellek, oturum anahtarları ve çevrimdışı veriler güvenlik nedeniyle temizlendi.
+            {isPermanentlyWiped
+              ? 'Yerel veriler, önbellek ve oturum anahtarları güvenlik nedeniyle kalıcı olarak temizlendi.'
+              : 'Cihaz kimliğiniz yönetici güvenlik listesinde engelli durumdadır.'}
           </div>
           <div className="pt-2">
             <button
@@ -308,7 +327,9 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
         </header>
 
         {/* Transient Locked / Kicked Banner */}
-        {lockdownState && lockdownState.type !== 'wiped' && (
+        {lockdownState &&
+          lockdownState.type !== 'wiped' &&
+          lockdownState.type !== 'banned' && (
           <div
             role="alert"
             data-lockdown-type={lockdownState.type}
@@ -367,7 +388,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
               type="button"
               role="tab"
               aria-selected={activeTab === 'dealer'}
-              disabled={isPermanentlyWiped}
+              disabled={isPermanentlyWiped || isPermanentlyBanned}
               onClick={() => {
                 setActiveTab('dealer');
                 setDealerError(null);
@@ -569,7 +590,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                   </form>
                 )}
 
-                {isPermanentlyWiped && (
+                {(isPermanentlyWiped || isPermanentlyBanned) && (
                   <button
                     type="button"
                     onClick={() => setAdminRecoveryOpen(false)}

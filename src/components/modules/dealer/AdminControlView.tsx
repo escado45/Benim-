@@ -1,43 +1,55 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
-  Check,
+  Ban,
+  Flame,
+  Globe,
   KeyRound,
   Lock,
   LogOut,
+  Monitor,
   Plus,
   RefreshCw,
+  Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Smartphone,
   Trash2,
   Unlock,
   UserX,
-  X,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
+import { GatewayConnectionBar } from '../../GatewayConnectionBar';
 import {
   type AdminDashboardPayload,
-  approveListing,
+  banConnectedDevice,
   clearBannedDevices,
   createDealerAccount,
-  deleteAdminListing,
+  deleteConnectedDeviceRecord,
   deleteDealerAccount,
   fetchAdminDashboard,
   kickAllDealers,
+  kickConnectedDevice,
   kickDealerSession,
   lockDealerAccount,
   loginAdmin,
-  rejectListing,
   resetDealerPassword,
+  restrictConnectedDevice,
   setGlobalNetworkLock,
   setupAdminPasscode,
-  toggleListingSold,
+  unbanConnectedDevice,
   unlockDealerAccount,
+  unrestrictConnectedDevice,
+  wipeConnectedDeviceApk,
   wipeDealerApkAccess,
 } from '../../../services/dealerNetworkApi';
-import { formatTRY } from '../../../utils/shopLogic';
-import type { NetworkStatusSummary } from '../../../types/dealerNetwork';
+import type {
+  NetworkStatusSummary,
+  RegisteredDeviceIdentity,
+} from '../../../types/dealerNetwork';
 
 interface AdminControlViewProps {
   networkStatus: NetworkStatusSummary;
@@ -47,7 +59,35 @@ interface AdminControlViewProps {
   onSessionExpired?: () => void;
 }
 
-type AdminTab = 'pending' | 'dealers' | 'published' | 'security';
+type AdminTab = 'devices' | 'dealers' | 'security';
+type DeviceFilter = 'all' | 'online' | 'restricted' | 'blocked';
+
+const RESTRICT_MODULE_OPTIONS = [
+  { key: 'teknik-servis', label: 'Teknik Servis' },
+  { key: 'aksesuar', label: 'Aksesuar' },
+  { key: 'cihazlar', label: 'Cihazlar' },
+  { key: 'veresiye', label: 'Veresiye' },
+  { key: 'kasa', label: 'Kasa' },
+] as const;
+
+function formatDateTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('tr-TR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function getPlatformLabel(platform: RegisteredDeviceIdentity['platform']): string {
+  if (platform === 'android-apk') return 'Android APK';
+  if (platform === 'web-mobile') return 'Mobil Web';
+  return 'Masaüstü Web';
+}
 
 export const AdminControlView: React.FC<AdminControlViewProps> = ({
   networkStatus,
@@ -56,7 +96,6 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
   onDataChanged,
   onSessionExpired,
 }) => {
-  // Token kept strictly in React memory (never localStorage/sessionStorage)
   const [token, setToken] = useState<string | null>(initialToken);
   const [isConfigured, setIsConfigured] = useState(networkStatus.adminConfigured);
   const [adminEmailInput, setAdminEmailInput] = useState('');
@@ -66,24 +105,34 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
   const [isAuthBusy, setIsAuthBusy] = useState(false);
 
   const [dashboard, setDashboard] = useState<AdminDashboardPayload | null>(null);
-  const [activeTab, setActiveTab] = useState<AdminTab>('pending');
+  const [activeTab, setActiveTab] = useState<AdminTab>('devices');
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // Add dealer form
+  // Device roster filters & inline control drawers
+  const [deviceSearch, setDeviceSearch] = useState('');
+  const [deviceFilter, setDeviceFilter] = useState<DeviceFilter>('all');
+  const [restrictTargetId, setRestrictTargetId] = useState<string | null>(null);
+  const [restrictReadOnly, setRestrictReadOnly] = useState(true);
+  const [restrictBlockedModules, setRestrictBlockedModules] = useState<string[]>([]);
+  const [restrictReason, setRestrictReason] = useState('');
+  const [confirmWipeDeviceId, setConfirmWipeDeviceId] = useState<string | null>(null);
+  const [confirmBanDeviceId, setConfirmBanDeviceId] = useState<string | null>(null);
+  const [banReasonInput, setBanReasonInput] = useState('');
+  const [confirmDeleteDeviceId, setConfirmDeleteDeviceId] = useState<string | null>(null);
+
+  // Dealer management state
   const [showAddDealer, setShowAddDealer] = useState(false);
   const [dealerName, setDealerName] = useState('');
   const [dealerEmail, setDealerEmail] = useState('');
   const [dealerPhone, setDealerPhone] = useState('');
   const [dealerUsername, setDealerUsername] = useState('');
   const [dealerPassword, setDealerPassword] = useState('');
-
-  // Inline password reset & delete confirmation
   const [resetTargetId, setResetTargetId] = useState<string | null>(null);
   const [resetNewPass, setResetNewPass] = useState('');
   const [deleteDealerId, setDeleteDealerId] = useState<string | null>(null);
-  const [rejectTargetId, setRejectTargetId] = useState<string | null>(null);
-  const [rejectReason, setRejectReason] = useState('');
+
   const [globalLockMsg, setGlobalLockMsg] = useState(networkStatus.globalLockMessage);
 
   useEffect(() => {
@@ -92,15 +141,20 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
   }, [networkStatus]);
 
   const loadDashboard = useCallback(
-    async (activeToken: string) => {
+    async (activeToken: string, silent = false) => {
+      if (!silent) setIsRefreshing(true);
       try {
         const data = await fetchAdminDashboard(activeToken);
         setDashboard(data);
         setGlobalLockMsg(data.settings.globalLockMessage);
       } catch (err) {
-        setActionError(err instanceof Error ? err.message : 'Yönetici verileri alınamadı.');
-        setToken(null);
-        onSessionExpired?.();
+        if (!silent) {
+          setActionError(err instanceof Error ? err.message : 'Yönetici verileri alınamadı.');
+          setToken(null);
+          onSessionExpired?.();
+        }
+      } finally {
+        if (!silent) setIsRefreshing(false);
       }
     },
     [onSessionExpired]
@@ -113,10 +167,20 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     }
   }, [initialToken, loadDashboard]);
 
+  // Live auto-refresh every 8 seconds so newly connected APK phones appear immediately
+  useEffect(() => {
+    if (!token) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void loadDashboard(token, true);
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [loadDashboard, token]);
+
   const flashNotice = (msg: string) => {
     setActionError(null);
     setActionNotice(msg);
-    window.setTimeout(() => setActionNotice(null), 3500);
+    window.setTimeout(() => setActionNotice(null), 4000);
   };
 
   const handleSetupSubmit = async (e: React.FormEvent) => {
@@ -176,6 +240,19 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     }
   };
 
+  const runAdminAction = async (fn: () => Promise<void>, successMessage: string) => {
+    if (!token) return;
+    setActionError(null);
+    try {
+      await fn();
+      await loadDashboard(token);
+      onDataChanged();
+      flashNotice(successMessage);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'İşlem başarısız.');
+    }
+  };
+
   const handleCreateDealer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
@@ -202,18 +279,39 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     }
   };
 
-  const runAdminAction = async (fn: () => Promise<void>, successMessage: string) => {
-    if (!token) return;
-    setActionError(null);
-    try {
-      await fn();
-      await loadDashboard(token);
-      onDataChanged();
-      flashNotice(successMessage);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'İşlem başarısız.');
+  const devices = dashboard?.devices ?? [];
+  const deviceStats = useMemo(() => {
+    let online = 0;
+    let restricted = 0;
+    let blocked = 0;
+    for (const d of devices) {
+      if (d.isOnline) online += 1;
+      if (d.status === 'restricted') restricted += 1;
+      if (d.status === 'banned' || d.status === 'wiped') blocked += 1;
     }
-  };
+    return { total: devices.length, online, restricted, blocked };
+  }, [devices]);
+
+  const filteredDevices = useMemo(() => {
+    const q = deviceSearch.trim().toLowerCase();
+    return devices.filter((d) => {
+      if (deviceFilter === 'online' && !d.isOnline) return false;
+      if (deviceFilter === 'restricted' && d.status !== 'restricted') return false;
+      if (deviceFilter === 'blocked' && d.status !== 'banned' && d.status !== 'wiped') {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        d.identityCode.toLowerCase().includes(q) ||
+        d.deviceId.toLowerCase().includes(q) ||
+        d.displayName.toLowerCase().includes(q) ||
+        (d.email ?? '').toLowerCase().includes(q) ||
+        (d.username ?? '').toLowerCase().includes(q) ||
+        d.deviceModel.toLowerCase().includes(q) ||
+        d.ipAddress.toLowerCase().includes(q)
+      );
+    });
+  }, [deviceFilter, deviceSearch, devices]);
 
   // --- First-Run Admin Setup or Passcode Login ---
   if (!token || !dashboard) {
@@ -225,7 +323,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 min-h-[36px]"
         >
           <ArrowLeft className="w-4 h-4" />
-          Ortak Paylaşıma Dön
+          Ana Ekrana Dön
         </button>
 
         <div className="rounded-3xl bg-white border border-slate-200/80 p-6 shadow-sm space-y-5">
@@ -239,7 +337,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               </h2>
               <p className="text-xs text-slate-500">
                 {isConfigured
-                  ? 'Tüm bayi ağı, onaylar ve uzaktan güvenlik kontrolü'
+                  ? 'Bağlı APK kimlik listesi ve tam uzaktan güvenlik kontrolü'
                   : 'İlk kurulum — belirlediğiniz şifre sunucuda şifrelenerek kilitlenir'}
               </p>
             </div>
@@ -269,7 +367,6 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                   className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
-
               <div>
                 <label htmlFor="admin-setup-pin" className="block text-xs font-semibold text-slate-700 mb-1">
                   Yönetici Giriş Şifresi *
@@ -284,7 +381,6 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                   className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tracking-widest"
                 />
               </div>
-
               <div>
                 <label htmlFor="admin-setup-confirm" className="block text-xs font-semibold text-slate-700 mb-1">
                   Şifreyi Tekrar Girin *
@@ -299,7 +395,6 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                   className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tracking-widest"
                 />
               </div>
-
               <button
                 type="submit"
                 disabled={isAuthBusy}
@@ -323,7 +418,6 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                   className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
-
               <div>
                 <label htmlFor="admin-login-pin" className="block text-xs font-semibold text-slate-700 mb-1">
                   Yönetici Şifresi *
@@ -338,7 +432,6 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                   className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tracking-widest"
                 />
               </div>
-
               <button
                 type="submit"
                 disabled={isAuthBusy}
@@ -353,8 +446,6 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     );
   }
 
-  const pendingListings = dashboard.listings.filter((l) => l.approvalStatus === 'pending');
-  const publishedListings = dashboard.listings.filter((l) => l.approvalStatus !== 'pending');
   const maxDealers = dashboard.settings.maxDealers;
   const dealerQuotaFull = dashboard.dealers.length >= maxDealers;
 
@@ -367,10 +458,12 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
             <ShieldCheck className="w-5 h-5 text-emerald-400" />
           </div>
           <div className="min-w-0">
-            <h2 className="text-base font-extrabold truncate">Yönetici Kontrol Merkezi</h2>
+            <h2 className="text-base font-extrabold truncate">
+              Yönetici Cihaz Kimlik &amp; Güvenlik Merkezi
+            </h2>
             <p className="text-xs text-slate-300 truncate">
               {dashboard.adminEmail ? `${dashboard.adminEmail} · ` : ''}
-              Bayiler: {dashboard.dealers.length}/{maxDealers} · Onay Bekleyen: {pendingListings.length}
+              {deviceStats.online} Çevrimiçi / {deviceStats.total} Kayıtlı Cihaz
               {dashboard.settings.globalLock ? ' · SİSTEM KİLİTLİ' : ''}
             </p>
           </div>
@@ -380,23 +473,20 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
           <button
             type="button"
             onClick={() => void loadDashboard(token)}
-            aria-label="Yönetici panelini yenile"
+            disabled={isRefreshing}
+            aria-label="Cihaz listesini yenile"
             className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold inline-flex items-center gap-1.5"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             Yenile
           </button>
           <button
             type="button"
-            onClick={() => {
-              setToken(null);
-              setDashboard(null);
-              onBack();
-            }}
-            className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-red-500/80 text-xs font-semibold inline-flex items-center gap-1.5"
+            onClick={onBack}
+            className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold inline-flex items-center gap-1.5"
           >
             <LogOut className="w-3.5 h-3.5" />
-            Çıkış
+            Ana Ekran
           </button>
         </div>
       </div>
@@ -419,14 +509,26 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
         </div>
       )}
 
-      {/* Navigation Tabs */}
-      <div role="tablist" aria-label="Yönetici Bölümleri" className="flex items-center gap-2 overflow-x-auto pb-1">
+      {/* Navigation Tabs: Cihaz Kimlikleri | Bayi Hesapları | Genel Güvenlik */}
+      <div
+        role="tablist"
+        aria-label="Yönetici Bölümleri"
+        className="flex items-center gap-2 overflow-x-auto pb-1"
+      >
         {(
           [
-            { id: 'pending', label: `Onay Bekleyen (${pendingListings.length})` },
-            { id: 'dealers', label: `Bayiler (${dashboard.dealers.length}/${maxDealers})` },
-            { id: 'published', label: `Ürünler (${publishedListings.length})` },
-            { id: 'security', label: 'Güvenlik & Kilitleme' },
+            {
+              id: 'devices',
+              label: `Bağlı APK Cihazları (${deviceStats.total})`,
+            },
+            {
+              id: 'dealers',
+              label: `Bayi Hesapları (${dashboard.dealers.length}/${maxDealers})`,
+            },
+            {
+              id: 'security',
+              label: 'Genel Güvenlik & Günlük',
+            },
           ] as const
         ).map((tab) => {
           const active = activeTab === tab.id;
@@ -437,7 +539,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               role="tab"
               aria-selected={active}
               onClick={() => setActiveTab(tab.id)}
-              className={`min-h-[40px] px-4 rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0 ${
+              className={`min-h-[42px] px-4 rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0 ${
                 active
                   ? 'bg-slate-900 text-white'
                   : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
@@ -450,123 +552,584 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       </div>
 
       {/* ============================================================
-          TAB 1: ONAY BEKLEYEN ÜRÜNLER
+          TAB 1: BAĞLI APK CİHAZLARI — OTOMATİK KİMLİK LİSTESİ & TAM KONTROL
       ============================================================ */}
-      {activeTab === 'pending' && (
-        <section aria-label="Onay Bekleyen Ürünler" className="space-y-3">
-          {pendingListings.length === 0 ? (
+      {activeTab === 'devices' && (
+        <section aria-label="Bağlı APK Cihaz Kimlikleri" className="space-y-4">
+          {/* 4 Metric Cards */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-2xl bg-white border border-slate-200/80 p-3.5">
+              <div className="text-[11px] font-semibold text-slate-500">Toplam APK / Cihaz</div>
+              <div className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums">
+                {deviceStats.total}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-white border border-emerald-200/80 p-3.5">
+              <div className="text-[11px] font-semibold text-emerald-700">Şu An Çevrimiçi</div>
+              <div className="mt-1 text-2xl font-extrabold text-emerald-700 tabular-nums">
+                {deviceStats.online}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-white border border-amber-200/80 p-3.5">
+              <div className="text-[11px] font-semibold text-amber-700">Kısıtlı Cihaz</div>
+              <div className="mt-1 text-2xl font-extrabold text-amber-700 tabular-nums">
+                {deviceStats.restricted}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-white border border-red-200/80 p-3.5">
+              <div className="text-[11px] font-semibold text-red-700">Banlı / İmha</div>
+              <div className="mt-1 text-2xl font-extrabold text-red-700 tabular-nums">
+                {deviceStats.blocked}
+              </div>
+            </div>
+          </div>
+
+          {/* Search & Status Filter */}
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={deviceSearch}
+                onChange={(e) => setDeviceSearch(e.target.value)}
+                placeholder="Kimlik kodu (CGM-...), cihaz modeli, Gmail veya IP ara..."
+                aria-label="Cihaz kimliği ara"
+                className="w-full min-h-[42px] pl-10 pr-3.5 rounded-xl bg-white border border-slate-200 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+              />
+            </div>
+            <div className="flex items-center gap-1.5 overflow-x-auto">
+              {(
+                [
+                  { id: 'all', label: 'Tümü' },
+                  { id: 'online', label: 'Çevrimiçi' },
+                  { id: 'restricted', label: 'Kısıtlı' },
+                  { id: 'blocked', label: 'Banlı / İmha' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setDeviceFilter(f.id)}
+                  className={`min-h-[38px] px-3 rounded-xl text-xs font-bold whitespace-nowrap transition ${
+                    deviceFilter === f.id
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Device Identity Roster */}
+          {filteredDevices.length === 0 ? (
             <div className="rounded-2xl bg-white border border-slate-200/80 p-8 text-center">
-              <p className="text-sm font-bold text-slate-700">Onay bekleyen ürün yok</p>
+              <Smartphone className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="mt-2 text-sm font-bold text-slate-700">Kayıtlı cihaz bulunamadı</p>
               <p className="mt-1 text-xs text-slate-500">
-                Bayiler yeni ürün yüklediğinde inceleme ve onay için burada görünecektir.
+                Bu APK herhangi bir telefonda açılıp internete bağlandığı anda kimlik kartı otomatik olarak burada listelenir.
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-              {pendingListings.map((item) => (
-                <article
-                  key={item.id}
-                  className="rounded-2xl bg-white border border-amber-200 p-4 space-y-3"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <h3 className="text-sm font-extrabold text-slate-900">{item.title}</h3>
-                      <div className="text-xs text-slate-500">
-                        {item.dealerName} · {item.dealerEmail}
+            <div className="space-y-3.5">
+              {filteredDevices.map((dev) => {
+                const isSelfAdmin = dev.deviceId === dashboard.currentAdminDeviceId;
+                const isBlocked = dev.status === 'banned' || dev.status === 'wiped';
+                const isRestricted = dev.status === 'restricted';
+
+                return (
+                  <article
+                    key={dev.deviceId}
+                    data-device-id={dev.deviceId}
+                    className={`rounded-2xl bg-white border p-4 space-y-3.5 shadow-[0_1px_4px_rgba(15,23,42,0.03)] ${
+                      dev.status === 'wiped'
+                        ? 'border-red-400 bg-red-50/35'
+                        : dev.status === 'banned'
+                          ? 'border-red-300 bg-red-50/20'
+                          : isRestricted
+                            ? 'border-amber-300 bg-amber-50/25'
+                            : dev.isOnline
+                              ? 'border-emerald-200'
+                              : 'border-slate-200/90'
+                    }`}
+                  >
+                    {/* Identity Card Header */}
+                    <div className="flex flex-wrap items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div
+                          className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${
+                            dev.status === 'wiped' || dev.status === 'banned'
+                              ? 'bg-red-100 text-red-700'
+                              : isRestricted
+                                ? 'bg-amber-100 text-amber-800'
+                                : dev.role === 'admin'
+                                  ? 'bg-slate-900 text-emerald-400'
+                                  : 'bg-blue-50 text-blue-700'
+                          }`}
+                        >
+                          {dev.platform === 'web-desktop' ? (
+                            <Monitor className="w-5 h-5" />
+                          ) : (
+                            <Smartphone className="w-5 h-5" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-sm font-extrabold text-slate-900 truncate">
+                              {dev.displayName}
+                            </h3>
+                            <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+                              {dev.identityCode}
+                            </span>
+                            {isSelfAdmin && (
+                              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-md bg-slate-900 text-emerald-300">
+                                Bu Cihaz (Yönetici)
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span>{dev.deviceModel}</span>
+                            <span>·</span>
+                            <span>{dev.osVersion}</span>
+                            <span>·</span>
+                            <span className="font-semibold text-slate-700">
+                              {getPlatformLabel(dev.platform)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Live Connection + Control Status Badges */}
+                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                        <span
+                          className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg ${
+                            dev.isOnline
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-slate-100 text-slate-500'
+                          }`}
+                        >
+                          {dev.isOnline ? (
+                            <Wifi className="w-3 h-3" />
+                          ) : (
+                            <WifiOff className="w-3 h-3" />
+                          )}
+                          {dev.isOnline ? 'Çevrimiçi' : 'Çevrimdışı'}
+                        </span>
+
+                        <span
+                          className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg ${
+                            dev.status === 'active'
+                              ? 'bg-emerald-700 text-white'
+                              : dev.status === 'restricted'
+                                ? 'bg-amber-600 text-white'
+                                : dev.status === 'banned'
+                                  ? 'bg-red-600 text-white'
+                                  : 'bg-red-900 text-white'
+                          }`}
+                        >
+                          {dev.status === 'active'
+                            ? 'Aktif Yetkili'
+                            : dev.status === 'restricted'
+                              ? 'Kısıtlı'
+                              : dev.status === 'banned'
+                                ? 'Banlı'
+                                : 'APK İmha Edildi'}
+                        </span>
                       </div>
                     </div>
-                    <span className="text-base font-extrabold text-slate-900 tabular-nums shrink-0">
-                      {formatTRY(item.price)}
-                    </span>
-                  </div>
 
-                  {item.photos.length > 0 && (
-                    <div className="grid grid-cols-4 gap-2">
-                      {item.photos.map((src, i) => (
-                        <img
-                          key={`${item.id}-p-${i}`}
-                          src={src}
-                          alt={`${item.title} fotoğraf ${i + 1}`}
-                          className="aspect-square rounded-xl object-cover border border-slate-200"
-                        />
-                      ))}
-                    </div>
-                  )}
+                    {/* Structured Identity Data Grid (Kimlik Verisi) */}
+                    <dl className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2 rounded-xl bg-slate-50/90 border border-slate-200/70 p-3 text-xs">
+                      <div className="min-w-0">
+                        <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Gmail / Hesap
+                        </dt>
+                        <dd className="font-semibold text-slate-800 truncate">
+                          {dev.email || 'Giriş yapılmadı'}
+                        </dd>
+                      </div>
+                      <div className="min-w-0">
+                        <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Kullanıcı / Rol
+                        </dt>
+                        <dd className="font-semibold text-slate-800 truncate">
+                          {dev.username ? `@${dev.username}` : 'Misafir'} ·{' '}
+                          {dev.role === 'admin'
+                            ? 'Yönetici'
+                            : dev.role === 'dealer'
+                              ? 'Bayi'
+                              : 'Girişsiz'}
+                        </dd>
+                      </div>
+                      <div className="min-w-0">
+                        <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          IP Adresi
+                        </dt>
+                        <dd className="font-mono font-semibold text-slate-800 truncate">
+                          {dev.ipAddress}
+                        </dd>
+                      </div>
+                      <div className="min-w-0">
+                        <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Ekran / Bölge
+                        </dt>
+                        <dd className="font-medium text-slate-700 truncate">
+                          {dev.screenResolution} · {dev.timezone}
+                        </dd>
+                      </div>
+                      <div className="min-w-0">
+                        <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          İlk Bağlantı
+                        </dt>
+                        <dd className="font-mono text-[11px] text-slate-700 truncate">
+                          {formatDateTime(dev.firstSeenAt)}
+                        </dd>
+                      </div>
+                      <div className="min-w-0">
+                        <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Son Sinyal ({dev.checkinCount}x)
+                        </dt>
+                        <dd className="font-mono text-[11px] text-slate-700 truncate">
+                          {formatDateTime(dev.lastSeenAt)}
+                        </dd>
+                      </div>
+                    </dl>
 
-                  <p className="text-xs text-slate-700 leading-relaxed">{item.description}</p>
+                    {/* Active Restriction / Ban Note */}
+                    {(dev.statusReason || dev.restriction) && dev.status !== 'active' && (
+                      <div
+                        className={`rounded-xl px-3 py-2 text-xs font-semibold ${
+                          isRestricted
+                            ? 'bg-amber-50 border border-amber-200 text-amber-900'
+                            : 'bg-red-50 border border-red-200 text-red-800'
+                        }`}
+                      >
+                        {dev.restriction?.reason || dev.statusReason}
+                        {dev.restriction && dev.restriction.blockedModules.length > 0 && (
+                          <span className="block mt-0.5 text-[11px] font-normal">
+                            Engelli Modüller: {dev.restriction.blockedModules.join(', ')}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
-                  {rejectTargetId === item.id ? (
-                    <div className="flex gap-2 pt-1">
-                      <input
-                        type="text"
-                        value={rejectReason}
-                        onChange={(e) => setRejectReason(e.target.value)}
-                        placeholder="Red nedeni (opsiyonel)"
-                        className="flex-1 min-h-[38px] px-3 rounded-xl border border-slate-200 text-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const r = rejectReason;
-                          setRejectTargetId(null);
-                          setRejectReason('');
-                          void runAdminAction(
-                            () => rejectListing(token, item.id, r),
-                            'Ürün reddedildi.'
-                          );
-                        }}
-                        className="min-h-[38px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold"
-                      >
-                        Reddet
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRejectTargetId(null)}
-                        className="min-h-[38px] px-2.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-semibold"
-                      >
-                        İptal
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void runAdminAction(
-                            () => approveListing(token, item.id),
-                            'Ürün onaylandı ve ortak vitrinde yayınlandı!'
-                          )
-                        }
-                        className="flex-1 min-h-[40px] px-3.5 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 inline-flex items-center justify-center gap-1.5"
-                      >
-                        <Check className="w-4 h-4" />
-                        Onayla ve Yayınla
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRejectTargetId(item.id);
-                          setRejectReason('');
-                        }}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-red-50 text-red-700 text-xs font-bold hover:bg-red-100 inline-flex items-center gap-1"
-                      >
-                        <X className="w-4 h-4" />
-                        Reddet
-                      </button>
-                    </div>
-                  )}
-                </article>
-              ))}
+                    {/* Full-Authority Remote Device Controls */}
+                    {!isSelfAdmin && (
+                      <div className="pt-2 border-t border-slate-100 space-y-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {/* 1. Restrict / Unrestrict */}
+                          {isRestricted ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void runAdminAction(
+                                  () => unrestrictConnectedDevice(token, dev.deviceId),
+                                  `${dev.identityCode} üzerindeki kısıtlama kaldırıldı.`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-bold"
+                            >
+                              <Unlock className="w-3.5 h-3.5" />
+                              Kısıtı Kaldır
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBlocked}
+                              onClick={() => {
+                                setConfirmBanDeviceId(null);
+                                setConfirmWipeDeviceId(null);
+                                if (restrictTargetId === dev.deviceId) {
+                                  setRestrictTargetId(null);
+                                } else {
+                                  setRestrictTargetId(dev.deviceId);
+                                  setRestrictReadOnly(true);
+                                  setRestrictBlockedModules([]);
+                                  setRestrictReason('');
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100 text-xs font-bold disabled:opacity-40"
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                              Kısıtla
+                            </button>
+                          )}
+
+                          {/* 2. Kick */}
+                          <button
+                            type="button"
+                            disabled={isBlocked}
+                            onClick={() =>
+                              void runAdminAction(
+                                () => kickConnectedDevice(token, dev.deviceId),
+                                `${dev.identityCode} cihazı anında sistemden atıldı.`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-slate-100 text-slate-800 hover:bg-slate-200 text-xs font-bold disabled:opacity-40"
+                          >
+                            <UserX className="w-3.5 h-3.5" />
+                            Sistemden At
+                          </button>
+
+                          {/* 3. Ban / Unban */}
+                          {isBlocked ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void runAdminAction(
+                                  () => unbanConnectedDevice(token, dev.deviceId),
+                                  `${dev.identityCode} banı ve engeli kaldırıldı.`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-emerald-700 text-white hover:bg-emerald-800 text-xs font-bold"
+                            >
+                              <ShieldOff className="w-3.5 h-3.5" />
+                              Banı / İmha Kilidini Kaldır
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRestrictTargetId(null);
+                                setConfirmWipeDeviceId(null);
+                                setConfirmBanDeviceId(
+                                  confirmBanDeviceId === dev.deviceId ? null : dev.deviceId
+                                );
+                                setBanReasonInput('');
+                              }}
+                              className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-orange-50 text-orange-800 border border-orange-200 hover:bg-orange-100 text-xs font-bold"
+                            >
+                              <Ban className="w-3.5 h-3.5" />
+                              Banla
+                            </button>
+                          )}
+
+                          {/* 4. Remote APK Wipe / Self-Destruct */}
+                          {dev.status !== 'wiped' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRestrictTargetId(null);
+                                setConfirmBanDeviceId(null);
+                                setConfirmWipeDeviceId(
+                                  confirmWipeDeviceId === dev.deviceId ? null : dev.deviceId
+                                );
+                              }}
+                              className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-red-600 text-white hover:bg-red-700 text-xs font-bold"
+                            >
+                              <Flame className="w-3.5 h-3.5" />
+                              APK Sil / İmha Et
+                            </button>
+                          )}
+
+                          {/* 5. Delete Record */}
+                          {confirmDeleteDeviceId === dev.deviceId ? (
+                            <div className="flex items-center gap-1.5 ml-auto">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteDeviceId(null);
+                                  void runAdminAction(
+                                    () => deleteConnectedDeviceRecord(token, dev.deviceId, true),
+                                    `${dev.identityCode} kimlik kaydı listeden silindi.`
+                                  );
+                                }}
+                                className="min-h-[36px] px-3 rounded-xl bg-slate-900 text-white text-xs font-bold"
+                              >
+                                Kaydı Sil
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteDeviceId(null)}
+                                className="min-h-[36px] px-2.5 rounded-xl bg-slate-100 text-slate-600 text-xs font-semibold"
+                              >
+                                İptal
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteDeviceId(dev.deviceId)}
+                              aria-label={`${dev.identityCode} kaydını listeden sil`}
+                              className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 ml-auto"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Inline Drawer: Restrict Options */}
+                        {restrictTargetId === dev.deviceId && (
+                          <div className="rounded-xl bg-amber-50/90 border border-amber-200 p-3.5 space-y-3">
+                            <div className="text-xs font-extrabold text-amber-950">
+                              Kısıtlama Ayarları · {dev.identityCode}
+                            </div>
+                            <label className="flex items-center gap-2 text-xs font-semibold text-amber-950 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={restrictReadOnly}
+                                onChange={(e) => setRestrictReadOnly(e.target.checked)}
+                                className="w-4 h-4 rounded border-amber-400 text-amber-700"
+                              />
+                              Salt Okunur Mod (Yeni kayıt ekleme, düzenleme ve silme tamamen engellensin)
+                            </label>
+                            <div>
+                              <div className="text-[11px] font-bold text-amber-900 mb-1.5">
+                                Kapatılacak Modüller (İsteğe bağlı):
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {RESTRICT_MODULE_OPTIONS.map((mod) => {
+                                  const selected = restrictBlockedModules.includes(mod.key);
+                                  return (
+                                    <button
+                                      key={mod.key}
+                                      type="button"
+                                      onClick={() =>
+                                        setRestrictBlockedModules((prev) =>
+                                          selected
+                                            ? prev.filter((k) => k !== mod.key)
+                                            : [...prev, mod.key]
+                                        )
+                                      }
+                                      className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition ${
+                                        selected
+                                          ? 'bg-amber-800 text-white border-amber-800'
+                                          : 'bg-white text-amber-900 border-amber-200 hover:bg-amber-100'
+                                      }`}
+                                    >
+                                      {mod.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                            <input
+                              type="text"
+                              value={restrictReason}
+                              onChange={(e) => setRestrictReason(e.target.value)}
+                              placeholder="Kısıtlama nedeni (isteğe bağlı, cihaz ekranında görünür)"
+                              className="w-full min-h-[38px] px-3 rounded-xl border border-amber-200 bg-white text-xs"
+                            />
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setRestrictTargetId(null)}
+                                className="min-h-[36px] px-3 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs font-semibold"
+                              >
+                                Vazgeç
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const payload = {
+                                    readOnly: restrictReadOnly,
+                                    blockedModules: restrictBlockedModules,
+                                    reason: restrictReason.trim() || undefined,
+                                  };
+                                  setRestrictTargetId(null);
+                                  void runAdminAction(
+                                    () => restrictConnectedDevice(token, dev.deviceId, payload),
+                                    `${dev.identityCode} cihazına kısıtlama uygulandı.`
+                                  );
+                                }}
+                                className="min-h-[36px] px-4 rounded-xl bg-amber-700 text-white text-xs font-bold hover:bg-amber-800"
+                              >
+                                Kısıtlamayı Uygula
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Inline Drawer: Ban Confirmation */}
+                        {confirmBanDeviceId === dev.deviceId && (
+                          <div className="rounded-xl bg-orange-50 border border-orange-200 p-3.5 space-y-2.5">
+                            <div className="text-xs font-extrabold text-orange-950">
+                              Cihazı Kalıcı Banla · {dev.identityCode}
+                            </div>
+                            <input
+                              type="text"
+                              value={banReasonInput}
+                              onChange={(e) => setBanReasonInput(e.target.value)}
+                              placeholder="Ban nedeni (isteğe bağlı)"
+                              className="w-full min-h-[38px] px-3 rounded-xl border border-orange-200 bg-white text-xs"
+                            />
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmBanDeviceId(null)}
+                                className="min-h-[36px] px-3 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs font-semibold"
+                              >
+                                İptal
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const reason = banReasonInput.trim() || undefined;
+                                  setConfirmBanDeviceId(null);
+                                  void runAdminAction(
+                                    () => banConnectedDevice(token, dev.deviceId, reason),
+                                    `${dev.identityCode} cihazı kalıcı olarak banlandı.`
+                                  );
+                                }}
+                                className="min-h-[36px] px-4 rounded-xl bg-orange-700 text-white text-xs font-bold hover:bg-orange-800"
+                              >
+                                Banlamayı Onayla
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Inline Drawer: Remote APK Self-Destruct Confirmation */}
+                        {confirmWipeDeviceId === dev.deviceId && (
+                          <div className="rounded-xl bg-red-50 border border-red-300 p-3.5 space-y-2.5">
+                            <div className="text-xs font-extrabold text-red-900">
+                              Dikkat: Uzaktan APK İmha &amp; Veri Temizliği ({dev.identityCode})
+                            </div>
+                            <p className="text-[11px] text-red-800 leading-relaxed">
+                              Bu komut cihaz internete bağlı olduğu anda APK içindeki tüm yerel verileri,
+                              önbelleği ve oturumları kalıcı olarak siler ve APK&apos;yı bu telefonda kullanılamaz hale getirir.
+                            </p>
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmWipeDeviceId(null)}
+                                className="min-h-[36px] px-3 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs font-semibold"
+                              >
+                                Vazgeç
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmWipeDeviceId(null);
+                                  void runAdminAction(
+                                    () => wipeConnectedDeviceApk(token, dev.deviceId),
+                                    `${dev.identityCode} için uzaktan APK imha komutu gönderildi!`
+                                  );
+                                }}
+                                className="min-h-[36px] px-4 rounded-xl bg-red-700 text-white text-xs font-bold hover:bg-red-800 inline-flex items-center gap-1.5"
+                              >
+                                <Flame className="w-3.5 h-3.5" />
+                                APK&apos;yı Uzaktan İmha Et
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
             </div>
           )}
         </section>
       )}
 
       {/* ============================================================
-          TAB 2: BAYİLER (MAX 25 BAYİ + UZAKTAN KONTROL)
+          TAB 2: BAYİ HESAPLARI (GİRİŞ YETKİSİ TANIMLAMA — MAX 25)
       ============================================================ */}
       {activeTab === 'dealers' && (
-        <section aria-label="Bayi Yönetimi" className="space-y-4">
+        <section aria-label="Bayi Hesapları Yönetimi" className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs font-bold text-slate-600">
               Kayıtlı Bayi Kontenjanı: {dashboard.dealers.length} / {maxDealers}
@@ -611,14 +1174,14 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                 </div>
                 <div>
                   <label htmlFor="nd-email" className="block text-xs font-semibold text-slate-700 mb-1">
-                    Bayi E-posta Adresi *
+                    Bayi Gmail Adresi *
                   </label>
                   <input
                     id="nd-email"
                     type="email"
                     value={dealerEmail}
                     onChange={(e) => setDealerEmail(e.target.value)}
-                    placeholder="bayi@mail.com"
+                    placeholder="bayi@gmail.com"
                     className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
@@ -637,7 +1200,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                 </div>
                 <div>
                   <label htmlFor="nd-user" className="block text-xs font-semibold text-slate-700 mb-1">
-                    Paylaşım Kullanıcı Adı *
+                    Kullanıcı Adı *
                   </label>
                   <input
                     id="nd-user"
@@ -651,7 +1214,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               </div>
               <div>
                 <label htmlFor="nd-pass" className="block text-xs font-semibold text-slate-700 mb-1">
-                  Paylaşım Şifresi *
+                  Giriş Şifresi *
                 </label>
                 <input
                   id="nd-pass"
@@ -720,12 +1283,11 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                       {d.status === 'active'
                         ? 'Aktif'
                         : d.status === 'locked'
-                          ? 'Uzaktan Kilitli'
-                          : 'APK Sıfırlandı'}
+                          ? 'Kilitli / Banlı'
+                          : 'APK İmha Edildi'}
                     </span>
                   </div>
 
-                  {/* Remote Security Controls per Dealer */}
                   <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
                     {d.status === 'active' ? (
                       <button
@@ -739,7 +1301,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                         className="inline-flex items-center gap-1 min-h-[36px] px-3 rounded-xl bg-amber-50 text-amber-800 hover:bg-amber-100 text-xs font-bold"
                       >
                         <Lock className="w-3.5 h-3.5" />
-                        Uzaktan Kilitle
+                        Kilitle / Banla
                       </button>
                     ) : (
                       <button
@@ -747,7 +1309,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                         onClick={() =>
                           void runAdminAction(
                             () => unlockDealerAccount(token, d.id),
-                            `${d.dealerName} kilidi açıldı.`
+                            `${d.dealerName} erişimi tekrar açıldı.`
                           )
                         }
                         className="inline-flex items-center gap-1 min-h-[36px] px-3 rounded-xl bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-bold"
@@ -776,13 +1338,13 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                       onClick={() =>
                         void runAdminAction(
                           () => wipeDealerApkAccess(token, d.id),
-                          `${d.dealerName} için uzaktan APK imha ve kalıcı cihaz engelleme uygulandı.`
+                          `${d.dealerName} için uzaktan APK imha uygulandı.`
                         )
                       }
                       className="inline-flex items-center gap-1 min-h-[36px] px-3 rounded-xl bg-red-600 text-white hover:bg-red-700 text-xs font-bold"
                     >
-                      <Smartphone className="w-3.5 h-3.5" />
-                      Uzaktan İmha / Engelle
+                      <Flame className="w-3.5 h-3.5" />
+                      APK İmha Et
                     </button>
 
                     <button
@@ -798,14 +1360,14 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                     </button>
 
                     {deleteDealerId === d.id ? (
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 ml-auto">
                         <button
                           type="button"
                           onClick={() => {
                             setDeleteDealerId(null);
                             void runAdminAction(
-                              () => deleteDealerAccount(token, d.id, true),
-                              `${d.dealerName} ve ilanları silindi.`
+                              () => deleteDealerAccount(token, d.id),
+                              `${d.dealerName} kalıcı olarak silindi.`
                             );
                           }}
                           className="min-h-[36px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold"
@@ -866,105 +1428,17 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       )}
 
       {/* ============================================================
-          TAB 3: YAYINDAKİ / İNCELENMİŞ ÜRÜNLER
-      ============================================================ */}
-      {activeTab === 'published' && (
-        <section aria-label="Yayındaki Ürünler" className="space-y-3">
-          {publishedListings.length === 0 ? (
-            <div className="rounded-2xl bg-white border border-slate-200/80 p-8 text-center text-xs text-slate-500">
-              Henüz onaylanmış veya reddedilmiş ürün yok.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-              {publishedListings.map((item) => (
-                <article
-                  key={item.id}
-                  className="rounded-2xl bg-white border border-slate-200/80 p-3.5 flex gap-3 items-start"
-                >
-                  {item.photos[0] && (
-                    <img
-                      src={item.photos[0]}
-                      alt={item.title}
-                      className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
-                    />
-                  )}
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-start justify-between gap-2">
-                      <h4 className="text-sm font-bold text-slate-900 truncate">{item.title}</h4>
-                      <span className="text-sm font-extrabold text-slate-900 tabular-nums shrink-0">
-                        {formatTRY(item.price)}
-                      </span>
-                    </div>
-                    <div className="text-xs text-slate-500">
-                      {item.dealerName} ·{' '}
-                      <span
-                        className={
-                          item.approvalStatus === 'approved'
-                            ? 'text-emerald-700 font-semibold'
-                            : 'text-red-600 font-semibold'
-                        }
-                      >
-                        {item.approvalStatus === 'approved'
-                          ? item.sold
-                            ? 'Yayında (Satıldı)'
-                            : 'Yayında'
-                          : 'Reddedildi'}
-                      </span>
-                    </div>
-                    <div className="pt-1.5 flex flex-wrap gap-2">
-                      {item.approvalStatus === 'approved' ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void runAdminAction(
-                              () => toggleListingSold(token, item.id),
-                              item.sold ? 'Ürün tekrar satışa açıldı.' : 'Ürün satıldı olarak işaretlendi.'
-                            )
-                          }
-                          className="min-h-[34px] px-3 rounded-lg bg-slate-100 text-slate-800 text-xs font-semibold hover:bg-slate-200"
-                        >
-                          {item.sold ? 'Müsait Yap' : 'Satıldı İşaretle'}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void runAdminAction(
-                              () => approveListing(token, item.id),
-                              'Ürün onaylandı ve yayına alındı.'
-                            )
-                          }
-                          className="min-h-[34px] px-3 rounded-lg bg-emerald-50 text-emerald-800 text-xs font-semibold"
-                        >
-                          Onayla
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void runAdminAction(
-                            () => deleteAdminListing(token, item.id),
-                            'Ürün kalıcı olarak silindi.'
-                          )
-                        }
-                        className="min-h-[34px] px-3 rounded-lg bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100"
-                      >
-                        Sil
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* ============================================================
-          TAB 4: GÜVENLİK, ACİL KİLİTLEME & DENETİM GÜNLÜĞÜ
+          TAB 3: GENEL GÜVENLİK, MERKEZ SUNUCU & DENETİM GÜNLÜĞÜ
       ============================================================ */}
       {activeTab === 'security' && (
-        <section aria-label="Güvenlik ve Uzaktan Kilitleme" className="space-y-4">
+        <section aria-label="Genel Güvenlik ve Denetim Günlüğü" className="space-y-4">
+          <GatewayConnectionBar
+            onGatewayChanged={() => {
+              onDataChanged();
+              void loadDashboard(token);
+            }}
+          />
+
           <div className="rounded-2xl bg-white border border-red-200 p-4 space-y-3.5">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-red-50 text-red-700 flex items-center justify-center shrink-0">
@@ -972,10 +1446,10 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               </div>
               <div>
                 <h3 className="text-sm font-extrabold text-slate-900">
-                  Acil Durum & Genel Sistem Kilidi
+                  Acil Durum &amp; Tüm APK&apos;ları Kilitle
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Tüm bayi ağını tek tuşla kilitleyebilir veya aktif tüm bayileri sistemden anında atabilirsiniz.
+                  Tek tuşla tüm bağlı telefonların erişimini kilitleyebilir veya tüm aktif oturumları anında sistemden atabilirsiniz.
                 </p>
               </div>
             </div>
@@ -1001,7 +1475,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                     () => setGlobalNetworkLock(token, !dashboard.settings.globalLock, globalLockMsg),
                     dashboard.settings.globalLock
                       ? 'Genel sistem kilidi kaldırıldı.'
-                      : 'Tüm bayi ağı uzaktan kilitlendi ve aktif oturumlar kapatıldı!'
+                      : 'Tüm APK cihazları uzaktan kilitlendi!'
                   )
                 }
                 className={`flex-1 min-h-[44px] px-4 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 ${
@@ -1018,7 +1492,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                 ) : (
                   <>
                     <Lock className="w-4 h-4" />
-                    Tüm Bayi Ağını Kilitle
+                    Tüm APK Cihazlarını Kilitle
                   </>
                 )}
               </button>
@@ -1028,32 +1502,33 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                 onClick={() =>
                   void runAdminAction(
                     () => kickAllDealers(token),
-                    'Tüm aktif bayiler sistemden anında atıldı.'
+                    'Tüm aktif cihazlar anında sistemden atıldı.'
                   )
                 }
                 className="min-h-[44px] px-4 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 inline-flex items-center gap-1.5"
               >
                 <UserX className="w-4 h-4" />
-                Tüm Bayileri Sistemden At
+                Tüm Cihazları Sistemden At
               </button>
             </div>
 
             {(dashboard.bannedDeviceCount ?? 0) > 0 && (
               <div className="pt-2 border-t border-red-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-red-800">
-                  APK Erişimi Kalıcı Engellenen Cihaz Sayısı: {dashboard.bannedDeviceCount}
+                <span className="font-semibold text-red-800 inline-flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5" />
+                  Kalıcı Engelli / İmha Edilen Cihaz Sayısı: {dashboard.bannedDeviceCount}
                 </span>
                 <button
                   type="button"
                   onClick={() =>
                     void runAdminAction(
                       () => clearBannedDevices(token),
-                      'Engelli cihaz kayıtları temizlendi.'
+                      'Tüm cihaz engelleri temizlendi.'
                     )
                   }
                   className="min-h-[36px] px-3 rounded-xl bg-slate-100 text-slate-700 font-bold hover:bg-slate-200"
                 >
-                  Cihaz Engellerini Temizle
+                  Tüm Engelleri Temizle
                 </button>
               </div>
             )}
@@ -1068,7 +1543,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               <p className="text-xs text-slate-500">Henüz güvenlik kaydı bulunmuyor.</p>
             ) : (
               <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                {dashboard.auditLogs.slice(0, 30).map((log) => (
+                {dashboard.auditLogs.slice(0, 40).map((log) => (
                   <div
                     key={log.id}
                     className="rounded-xl bg-slate-50 border border-slate-200/60 px-3 py-2 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-1"
@@ -1080,7 +1555,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                       <div className="text-[11px] text-slate-600">{log.details}</div>
                     </div>
                     <span className="text-[10px] font-mono text-slate-400 shrink-0">
-                      {new Date(log.createdAt).toLocaleString('tr-TR')}
+                      {formatDateTime(log.createdAt)}
                     </span>
                   </div>
                 ))}
