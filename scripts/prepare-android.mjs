@@ -8,11 +8,18 @@ const MANIFEST_PATH = path.resolve(ROOT, 'android/app/src/main/AndroidManifest.x
 
 const phase = process.argv[2] || 'pre';
 
-function isSafeHttpsUrl(raw) {
+function isAllowedPublicHttpsUrl(raw) {
   if (!raw || typeof raw !== 'string') return false;
   try {
     const parsed = new URL(raw.trim());
-    return parsed.protocol === 'https:';
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    // Never embed ephemeral AI Studio preview URLs into an Android APK —
+    // they require preview authentication and fail inside Android WebView.
+    if (/^ais-(dev|pre)-.*\.run\.app$/i.test(host)) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -21,16 +28,18 @@ function isSafeHttpsUrl(raw) {
 if (phase === 'pre') {
   const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   const appUrl = (process.env.APP_URL || '').trim();
-  if (isSafeHttpsUrl(appUrl)) {
+  if (isAllowedPublicHttpsUrl(appUrl)) {
     config.server = {
       url: appUrl.replace(/\/+$/, ''),
       cleartext: false,
       androidScheme: 'https',
     };
-    console.log(`[prepare-android] Configured live HTTPS server URL: ${config.server.url}`);
+    console.log(`[prepare-android] Configured custom public HTTPS server URL: ${config.server.url}`);
   } else {
-    delete config.server;
-    console.log('[prepare-android] No valid HTTPS APP_URL provided; bundling local dist/ assets.');
+    config.server = {
+      androidScheme: 'https',
+    };
+    console.log('[prepare-android] Bundling standalone dist/ assets directly inside Android APK.');
   }
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', 'utf8');
 } else if (phase === 'post') {

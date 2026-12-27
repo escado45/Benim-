@@ -23,6 +23,7 @@ import {
   validateAccessoryInput,
 } from '../../utils/shopLogic';
 import { compressImageFile } from '../../utils/photoStore';
+import { matchAccessoryPhotoLocally } from '../../utils/localVisualMatch';
 import type { AccessoryCategory, AccessoryItem } from '../../types/shop';
 
 interface AksesuarViewProps {
@@ -146,30 +147,39 @@ export const AksesuarView: React.FC<AksesuarViewProps> = ({
         photoDataUrl: accessoryPhotos[item.id] || undefined,
       }));
 
-      const res = await fetch('/api/accessories/match-visual', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          queryPhotoDataUrl: capturedDataUrl,
-          candidates,
-        }),
-      });
-
-      const payload = (await res.json()) as {
+      let payload: {
         matchedId?: string | null;
         confidence?: number;
         reason?: string;
         alternativeIds?: string[];
         error?: string;
-      };
+      } | null = null;
 
-      if (!res.ok) {
-        setVisualState({
-          status: 'error',
-          queryPhoto: capturedDataUrl,
-          errorMessage: payload.error || 'Görsel yapay zeka servisine ulaşılamadı.',
+      try {
+        const res = await fetch('/api/accessories/match-visual', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            queryPhotoDataUrl: capturedDataUrl,
+            candidates,
+          }),
         });
-        return;
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          payload = (await res.json()) as {
+            matchedId?: string | null;
+            confidence?: number;
+            reason?: string;
+            alternativeIds?: string[];
+            error?: string;
+          };
+        }
+      } catch {
+        // Standalone APK / offline: fall through to on-device visual matcher
+      }
+
+      if (!payload) {
+        payload = await matchAccessoryPhotoLocally(capturedDataUrl, candidates);
       }
 
       const matchedItem = payload.matchedId
@@ -201,7 +211,7 @@ export const AksesuarView: React.FC<AksesuarViewProps> = ({
       setVisualState({
         status: 'error',
         queryPhoto: capturedDataUrl,
-        errorMessage: 'Sunucu bağlantısı kurulamadı. Lütfen tekrar deneyin.',
+        errorMessage: 'Görsel eşleştirme sırasında beklenmeyen bir hata oluştu. Lütfen tekrar deneyin.',
       });
     }
   };

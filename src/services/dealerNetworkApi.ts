@@ -6,6 +6,10 @@ import type {
   NetworkStatusSummary,
   PublicDealerListing,
 } from '../types/dealerNetwork';
+import {
+  StandaloneApiError,
+  getStandaloneDealerEngine,
+} from './standaloneDealerNetwork';
 
 const DEVICE_ID_STORAGE_KEY = 'cadde_gsm_device_fingerprint_v1';
 
@@ -96,6 +100,40 @@ export async function executeClientRemoteWipe(): Promise<void> {
   }
 }
 
+let useStandaloneBackend = false;
+
+function isBundledNativeProtocol(): boolean {
+  if (typeof window === 'undefined') return false;
+  const proto = window.location.protocol;
+  return proto === 'capacitor:' || proto === 'file:' || proto === 'ionic:';
+}
+
+async function callStandalone<T>(
+  path: string,
+  options: {
+    method?: string;
+    token?: string | null;
+    body?: unknown;
+  }
+): Promise<T> {
+  try {
+    return await getStandaloneDealerEngine().handle<T>(path, {
+      method: options.method,
+      token: options.token,
+      body: options.body,
+      deviceId: getOrCreateDeviceId(),
+    });
+  } catch (err) {
+    if (err instanceof StandaloneApiError) {
+      throw new DealerApiError(err.message, err.status, err.code);
+    }
+    throw new DealerApiError(
+      err instanceof Error ? err.message : 'İşlem gerçekleştirilemedi.',
+      500
+    );
+  }
+}
+
 async function apiFetch<T>(
   path: string,
   options: {
@@ -104,6 +142,11 @@ async function apiFetch<T>(
     body?: unknown;
   } = {}
 ): Promise<T> {
+  if (useStandaloneBackend || isBundledNativeProtocol()) {
+    useStandaloneBackend = true;
+    return callStandalone<T>(path, options);
+  }
+
   const headers: Record<string, string> = {
     'X-Device-Id': getOrCreateDeviceId(),
   };
@@ -114,11 +157,25 @@ async function apiFetch<T>(
     headers.Authorization = `Bearer ${options.token}`;
   }
 
-  const res = await fetch(`/api/dealer-network${path}`, {
-    method: options.method ?? 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api/dealer-network${path}`, {
+      method: options.method ?? 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    // No backend server reachable (e.g., standalone bundled Android APK) — switch to standalone engine
+    useStandaloneBackend = true;
+    return callStandalone<T>(path, options);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    // Capacitor/static host returned HTML or 404 for /api/* — run standalone engine seamlessly
+    useStandaloneBackend = true;
+    return callStandalone<T>(path, options);
+  }
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {

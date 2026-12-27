@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       app_url:
-        description: 'Canlı uygulama HTTPS adresi (boş bırakılırsa varsayılan canlı adres kullanılır)'
+        description: 'İsteğe bağlı özel sunucu adresi (boş bırakın — uygulama APK içine gömülür)'
         required: false
-        default: 'https://ais-pre-dfunb6pnl73dijkzw26qzs-797770952374.europe-west1.run.app'
+        default: ''
         type: string
 
 permissions:
@@ -53,9 +53,9 @@ jobs:
       - name: Install Capacitor Android builder
         run: npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core@6.2.4 @capacitor/cli@6.2.4 @capacitor/android@6.2.4
 
-      - name: Configure Android live server URL
+      - name: Configure standalone Android APK bundle
         env:
-          APP_URL: ${{ github.event.inputs.app_url || vars.APP_URL || 'https://ais-pre-dfunb6pnl73dijkzw26qzs-797770952374.europe-west1.run.app' }}
+          APP_URL: ${{ github.event.inputs.app_url || vars.APP_URL || '' }}
         run: node scripts/prepare-android.mjs pre
 
       - name: Generate Android project
