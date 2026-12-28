@@ -678,7 +678,9 @@ function CaddeGsmShell() {
           <AksesuarView
             accessories={shop.data.accessories}
             accessoryPhotos={shop.accessoryPhotos}
+            accessoryPhotoGalleries={shop.accessoryPhotoGalleries}
             onAddAccessory={guardWrite(shop.addAccessory)}
+            onUpdateAccessoryPhotos={guardWrite(shop.updateAccessoryPhotos)}
             onSellAccessory={guardWrite(shop.sellAccessory)}
             onAdjustStock={guardWrite(shop.adjustAccessoryStock)}
             onDeleteAccessory={guardWrite(shop.deleteAccessory)}

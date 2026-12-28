@@ -270,15 +270,80 @@ export function normalizeQrCode(raw: string): string {
   return raw.trim().toUpperCase();
 }
 
+function stripCodeSeparators(code: string): string {
+  return code.replace(/[\s\-_./]+/g, '');
+}
+
+function stripLeadingZerosIfNumeric(code: string): string {
+  if (/^\d{6,}$/.test(code)) {
+    return code.replace(/^0+/, '') || '0';
+  }
+  return code;
+}
+
 export function findAccessoryByQrCode(
   items: AccessoryItem[],
   rawCode: string
 ): AccessoryItem | null {
   const target = normalizeQrCode(rawCode);
   if (!target) return null;
-  return (
-    items.find((item) => normalizeQrCode(item.qrCode || '') === target) ?? null
-  );
+
+  // 1. Exact trimmed case-insensitive match
+  const exact = items.find((item) => normalizeQrCode(item.qrCode || '') === target);
+  if (exact) return exact;
+
+  // 2. Separator-insensitive match (e.g. CGSM-25W-001 === CGSM25W001)
+  const compactTarget = stripCodeSeparators(target);
+  if (compactTarget) {
+    const compactMatch = items.find((item) => {
+      const candidate = stripCodeSeparators(normalizeQrCode(item.qrCode || ''));
+      return candidate.length > 0 && candidate === compactTarget;
+    });
+    if (compactMatch) return compactMatch;
+
+    // 3. EAN-13 / UPC-A numeric leading-zero equivalence (e.g. 012345678905 === 12345678905)
+    const numericTarget = stripLeadingZerosIfNumeric(compactTarget);
+    if (numericTarget !== compactTarget || /^\d{6,}$/.test(compactTarget)) {
+      const numericMatch = items.find((item) => {
+        const candidate = stripCodeSeparators(normalizeQrCode(item.qrCode || ''));
+        if (!/^\d{6,}$/.test(candidate)) return false;
+        return stripLeadingZerosIfNumeric(candidate) === numericTarget;
+      });
+      if (numericMatch) return numericMatch;
+    }
+  }
+
+  return null;
+}
+
+function normalizeTrSearch(value: string): string {
+  return value
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+export function filterAccessoriesLocally(
+  items: AccessoryItem[],
+  query: string
+): AccessoryItem[] {
+  const clean = normalizeTrSearch(query.trim());
+  if (!clean) return items;
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  const compact = stripCodeSeparators(clean);
+  return items.filter((item) => {
+    const haystack = normalizeTrSearch(
+      `${item.name} ${item.category} ${item.visualNotes || ''} ${item.qrCode || ''}`
+    );
+    if (tokens.every((token) => haystack.includes(token))) {
+      return true;
+    }
+    const qrRaw = normalizeTrSearch(item.qrCode || '');
+    return compact.length > 0 && stripCodeSeparators(qrRaw).includes(compact);
+  });
 }
 
 export function generateAccessoryQrCode(): string {

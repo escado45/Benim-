@@ -54,6 +54,91 @@ export function removeAccessoryPhoto(accountScope: string, id: string): Record<s
   return next;
 }
 
+const ACCESSORY_GALLERY_PREFIX = 'cadde_gsm_accessory_gallery_v1_';
+
+export function loadAccessoryPhotoGalleries(accountScope: string): Record<string, string[]> {
+  if (typeof window === 'undefined' || !accountScope) return {};
+  const singleCover = loadAccessoryPhotos(accountScope);
+  const merged: Record<string, string[]> = {};
+
+  for (const [id, cover] of Object.entries(singleCover)) {
+    merged[id] = [cover];
+  }
+
+  try {
+    const raw = window.localStorage.getItem(`${ACCESSORY_GALLERY_PREFIX}${accountScope}`);
+    if (!raw) return merged;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (Array.isArray(v)) {
+        const imgs = v
+          .filter((item): item is string => typeof item === 'string' && item.startsWith('data:image/'))
+          .slice(0, 3);
+        if (imgs.length > 0) merged[k] = imgs;
+      }
+    }
+  } catch {
+    // Keep cover-based fallback
+  }
+  return merged;
+}
+
+export function saveAccessoryPhotoGallery(
+  accountScope: string,
+  id: string,
+  photos: string[]
+): Record<string, string[]> {
+  if (!accountScope) return {};
+  const current = loadAccessoryPhotoGalleries(accountScope);
+  const safePhotos = photos
+    .filter((p) => typeof p === 'string' && p.startsWith('data:image/'))
+    .slice(0, 3);
+
+  const next = { ...current };
+  if (safePhotos.length > 0) {
+    next[id] = safePhotos;
+    saveAccessoryPhoto(accountScope, id, safePhotos[0]);
+  } else {
+    delete next[id];
+    removeAccessoryPhoto(accountScope, id);
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(
+        `${ACCESSORY_GALLERY_PREFIX}${accountScope}`,
+        JSON.stringify(next)
+      );
+    } catch {
+      // If quota is tight, keep at least the primary cover photo in single-photo store
+    }
+  }
+  return next;
+}
+
+export function removeAccessoryPhotoGallery(
+  accountScope: string,
+  id: string
+): Record<string, string[]> {
+  if (!accountScope) return {};
+  removeAccessoryPhoto(accountScope, id);
+  const current = loadAccessoryPhotoGalleries(accountScope);
+  if (!(id in current)) return current;
+  const next = { ...current };
+  delete next[id];
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(
+        `${ACCESSORY_GALLERY_PREFIX}${accountScope}`,
+        JSON.stringify(next)
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return next;
+}
+
 const REPAIR_PHOTOS_STORAGE_PREFIX = 'cadde_gsm_repair_photos_v2_';
 
 export function loadRepairPhotos(accountScope: string): Record<string, string[]> {

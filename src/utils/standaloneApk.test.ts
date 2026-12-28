@@ -7,7 +7,11 @@ import {
 } from '../services/standaloneDealerNetwork';
 import {
   buildFeatureVectorFromRgba,
+  computeRotationInvariantPatchScore,
+  computeVisualSignatureSimilarity,
   computeVisualSimilarityScore,
+  extractVisualSignatureFromRgba,
+  rotateSquareRgba90,
 } from './localVisualMatch';
 import { isAndroidNativeApk, mapGoogleAuthError } from './runtimeEnv';
 import { resolveGatewayPhotoUrl, validateGatewayUrl } from './gatewayConfig';
@@ -271,6 +275,63 @@ test('localVisualMatch: scores identical RGB patterns at 100 and distinct patter
   assert.equal(computeVisualSimilarityScore(redVec, redVec), 100);
   const crossScore = computeVisualSimilarityScore(redVec, blueVec);
   assert.ok(crossScore < 45, `Expected distinct colors to score < 45, got ${crossScore}`);
+});
+
+test('localVisualMatch 4-signal engine: survives lighting changes and 90° rotation while rejecting distinct products', () => {
+  const size = 32;
+  const makePattern = (variant: 'productA' | 'productADim' | 'productB'): Uint8ClampedArray => {
+    const rgba = new Uint8ClampedArray(size * size * 4);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const off = (y * size + x) * 4;
+        if (variant === 'productA' || variant === 'productADim') {
+          const factor = variant === 'productADim' ? 0.68 : 1.0;
+          // Blue box top half with bright orange logo band on left-middle
+          const inLogo = x >= 6 && x <= 18 && y >= 10 && y <= 20;
+          const r = inLogo ? 240 : y < 16 ? 25 : 220;
+          const g = inLogo ? 120 : y < 16 ? 95 : 225;
+          const b = inLogo ? 20 : y < 16 ? 215 : 235;
+          rgba[off] = Math.round(r * factor);
+          rgba[off + 1] = Math.round(g * factor);
+          rgba[off + 2] = Math.round(b * factor);
+          rgba[off + 3] = 255;
+        } else {
+          // Product B: dark charcoal vertical stripe with neon green diagonal corner
+          const inDiag = x + y > 40;
+          const isStripe = x >= 12 && x <= 20;
+          rgba[off] = inDiag ? 45 : isStripe ? 210 : 32;
+          rgba[off + 1] = inDiag ? 225 : isStripe ? 40 : 35;
+          rgba[off + 2] = inDiag ? 60 : isStripe ? 165 : 38;
+          rgba[off + 3] = 255;
+        }
+      }
+    }
+    return rgba;
+  };
+
+  const prodA = makePattern('productA');
+  const prodADim = makePattern('productADim');
+  const prodB = makePattern('productB');
+
+  const sigA = extractVisualSignatureFromRgba(prodA, size);
+  const sigADim = extractVisualSignatureFromRgba(prodADim, size);
+  const sigB = extractVisualSignatureFromRgba(prodB, size);
+
+  assert.equal(computeVisualSignatureSimilarity(sigA, sigA), 100);
+
+  const dimScore = computeVisualSignatureSimilarity(sigA, sigADim);
+  assert.ok(dimScore >= 85, `Expected same product under dimmer light to score >= 85, got ${dimScore}`);
+
+  const diffScore = computeVisualSignatureSimilarity(sigA, sigB);
+  assert.ok(diffScore <= 60, `Expected distinct product to score <= 60, got ${diffScore}`);
+
+  // Rotated 90° and 180° versions of Product A must still lock at high score
+  const rotated90 = rotateSquareRgba90(prodA, size);
+  const rotated180 = rotateSquareRgba90(rotated90, size);
+  const rot90Score = computeRotationInvariantPatchScore(rotated90, sigA, size);
+  const rot180Score = computeRotationInvariantPatchScore(rotated180, sigA, size);
+  assert.ok(rot90Score >= 90, `Expected 90° rotated product to score >= 90, got ${rot90Score}`);
+  assert.ok(rot180Score >= 90, `Expected 180° rotated product to score >= 90, got ${rot180Score}`);
 });
 
 test('runtimeEnv: detects Android APK WebView accurately and maps Firebase Auth errors to Turkish', () => {
