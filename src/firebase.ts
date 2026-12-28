@@ -4,7 +4,9 @@ import {
   GoogleAuthProvider,
   createUserWithEmailAndPassword,
   getAuth,
+  linkWithCredential,
   reauthenticateWithCredential,
+  reauthenticateWithPopup,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
@@ -130,6 +132,12 @@ export async function signInWithEmailPassword(email: string, password: string) {
   return signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
 }
 
+export function hasCurrentUserPasswordProvider(): boolean {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return false;
+  return currentUser.providerData.some((p) => p.providerId === 'password');
+}
+
 export async function updateCurrentUserPassword(
   newPassword: string,
   currentPassword?: string
@@ -138,6 +146,33 @@ export async function updateCurrentUserPassword(
   if (!currentUser) {
     throw new Error('Aktif Firebase oturumu bulunamadı.');
   }
+
+  const hasPassword = hasCurrentUserPasswordProvider();
+  if (!hasPassword && currentUser.email) {
+    // Account was created via Google Sign-In and has no password yet:
+    // link Email/Password directly to the SAME UID so APK login works with zero data loss!
+    const cred = EmailAuthProvider.credential(currentUser.email, newPassword);
+    try {
+      await linkWithCredential(currentUser, cred);
+      return;
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
+      if (code === 'auth/requires-recent-login') {
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({ login_hint: currentUser.email });
+        await reauthenticateWithPopup(currentUser, provider);
+        await linkWithCredential(currentUser, cred);
+        return;
+      }
+      if (code !== 'auth/provider-already-linked') {
+        throw err;
+      }
+    }
+  }
+
   if (currentPassword && currentUser.email) {
     const credential = EmailAuthProvider.credential(currentUser.email, currentPassword);
     await reauthenticateWithCredential(currentUser, credential);

@@ -1,6 +1,10 @@
 import React, { useState } from 'react';
 import { KeyRound, Lock, ShieldCheck, X } from 'lucide-react';
-import { mapFirebaseAuthError, updateCurrentUserPassword } from '../firebase';
+import {
+  hasCurrentUserPasswordProvider,
+  mapFirebaseAuthError,
+  updateCurrentUserPassword,
+} from '../firebase';
 import { validatePasswordChangeInput } from '../utils/dealerDirectory';
 
 interface PasswordChangeModalProps {
@@ -30,6 +34,9 @@ export const PasswordChangeModal: React.FC<PasswordChangeModalProps> = ({
 
   if (!isOpen) return null;
 
+  const hasPasswordProvider = hasCurrentUserPasswordProvider();
+  const needsCurrentPassword = requireCurrentPassword && hasPasswordProvider;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -37,7 +44,7 @@ export const PasswordChangeModal: React.FC<PasswordChangeModalProps> = ({
       newPassword,
       confirmPassword,
       currentPassword,
-      requireCurrentPassword
+      needsCurrentPassword
     );
     if (!check.ok) {
       setError(check.error);
@@ -48,7 +55,7 @@ export const PasswordChangeModal: React.FC<PasswordChangeModalProps> = ({
     try {
       await updateCurrentUserPassword(
         newPassword.trim(),
-        requireCurrentPassword ? currentPassword.trim() : undefined
+        needsCurrentPassword ? currentPassword.trim() : undefined
       );
       await onSuccess();
       setCurrentPassword('');
@@ -81,8 +88,14 @@ export const PasswordChangeModal: React.FC<PasswordChangeModalProps> = ({
               {forced ? <ShieldCheck className="w-5 h-5" /> : <KeyRound className="w-5 h-5" />}
             </span>
             <div>
-              <h2 className="text-base font-extrabold text-slate-900">{title}</h2>
-              <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">{subtitle}</p>
+              <h2 className="text-base font-extrabold text-slate-900">
+                {hasPasswordProvider ? title : 'APK ve E-posta Giriş Şifresi Belirle'}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                {hasPasswordProvider
+                  ? subtitle
+                  : 'Google hesabınıza bir giriş şifresi tanımlayarak Android APK üzerinden e-posta ve şifreyle doğrudan giriş yapabilirsiniz.'}
+              </p>
             </div>
           </div>
           {!forced && onClose && (
@@ -116,7 +129,7 @@ export const PasswordChangeModal: React.FC<PasswordChangeModalProps> = ({
         )}
 
         <form onSubmit={handleSubmit} className="space-y-3.5" noValidate>
-          {requireCurrentPassword && (
+          {needsCurrentPassword && (
             <div>
               <label
                 htmlFor="pwd-change-current"
@@ -187,7 +200,11 @@ export const PasswordChangeModal: React.FC<PasswordChangeModalProps> = ({
               disabled={isBusy}
               className="flex-1 min-h-[44px] rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 active:scale-[0.99] transition disabled:opacity-50"
             >
-              {isBusy ? 'Güncelleniyor...' : 'Şifreyi Güncelle'}
+              {isBusy
+                ? 'Kaydediliyor...'
+                : hasPasswordProvider
+                  ? 'Şifreyi Güncelle'
+                  : 'Giriş Şifresini Kaydet'}
             </button>
           </div>
         </form>

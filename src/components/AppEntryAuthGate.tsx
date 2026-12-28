@@ -15,6 +15,7 @@ import {
   mapFirebaseAuthError,
   reloadCurrentUser,
   sendCurrentUserEmailVerification,
+  sendDealerPasswordReset,
   signInWithEmailPassword,
   signOutUser,
 } from '../firebase';
@@ -290,6 +291,22 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
       setAdminError(mapFirebaseAuthError(err));
     } finally {
       setIsGoogleBusy(false);
+    }
+  };
+
+  const handleSendAdminPasswordReset = async () => {
+    setAdminError(null);
+    setAdminNotice(null);
+    setIsAdminBusy(true);
+    try {
+      await sendDealerPasswordReset(SUPER_ADMIN_EMAIL);
+      setAdminNotice(
+        `${SUPER_ADMIN_EMAIL} adresine Firebase şifre belirleme / sıfırlama bağlantısı gönderildi. Gelen kutunuzdaki (veya Spam) bağlantıya tıklayıp şifrenizi belirledikten sonra giriş yapabilirsiniz.`
+      );
+    } catch (err) {
+      setAdminError(mapFirebaseAuthError(err));
+    } finally {
+      setIsAdminBusy(false);
     }
   };
 
@@ -639,6 +656,14 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                     className="w-full min-h-[46px] rounded-xl bg-blue-950 text-white text-sm font-bold hover:bg-slate-900 active:scale-[0.99] transition disabled:opacity-50"
                   >
                     {isAdminBusy ? 'Firebase ile Doğrulanıyor...' : 'Baş Yönetici Girişi Yap'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isAdminBusy}
+                    onClick={() => void handleSendAdminPasswordReset()}
+                    className="w-full py-1.5 text-center text-[11px] font-bold text-blue-700 hover:text-blue-900 hover:underline transition disabled:opacity-50"
+                  >
+                    Şifremi Unuttum / E-posta ile İlk Şifre Belirle
                   </button>
                 </form>
 
