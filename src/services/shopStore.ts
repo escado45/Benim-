@@ -5,11 +5,13 @@ import {
   doc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../firebase';
 import { createEmptyShopData } from '../utils/accountIsolation';
@@ -26,6 +28,7 @@ import type {
 } from '../types/shop';
 
 const SCOPED_VAULT_PREFIX = 'cadde_gsm_account_vault_v2_';
+const SCOPED_DELETED_PREFIX = 'cadde_gsm_account_deleted_v1_';
 
 function toIsoString(value: unknown): string {
   if (value instanceof Timestamp) {
@@ -37,22 +40,41 @@ function toIsoString(value: unknown): string {
   return new Date().toISOString();
 }
 
-function normalizeRepairTicket(raw: RepairTicket): RepairTicket {
+export function normalizeRepairTicket(raw: RepairTicket): RepairTicket {
   const validMonths: WarrantyMonths =
+    raw.warrantyMonths === 0 ||
     raw.warrantyMonths === 1 ||
     raw.warrantyMonths === 3 ||
     raw.warrantyMonths === 6 ||
     raw.warrantyMonths === 9
       ? raw.warrantyMonths
       : 3;
+
   const warrantyEndsAt =
-    typeof raw.warrantyEndsAt === 'string' && raw.warrantyEndsAt.length > 0
-      ? raw.warrantyEndsAt
-      : calculateWarrantyEndDate(raw.createdAt, validMonths);
+    validMonths === 0
+      ? ''
+      : typeof raw.warrantyEndsAt === 'string' && raw.warrantyEndsAt.length > 0
+        ? raw.warrantyEndsAt
+        : calculateWarrantyEndDate(raw.createdAt, validMonths);
+
+  const deliveredAt =
+    typeof raw.deliveredAt === 'string'
+      ? raw.deliveredAt
+      : raw.status === 'Teslim Edildi'
+        ? raw.updatedAt || raw.createdAt || ''
+        : '';
+
   return {
     ...raw,
+    customerName: typeof raw.customerName === 'string' ? raw.customerName : '',
+    phone: typeof raw.phone === 'string' ? raw.phone : '',
+    deviceModel: typeof raw.deviceModel === 'string' ? raw.deviceModel : 'Teknik Servis',
+    imei: typeof raw.imei === 'string' ? raw.imei : '',
+    issue: typeof raw.issue === 'string' ? raw.issue : '',
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
     warrantyMonths: validMonths,
     warrantyEndsAt,
+    deliveredAt,
   };
 }
 
@@ -87,6 +109,34 @@ export function saveScopedLocalShopData(accountScope: string, state: ShopDataSta
     window.localStorage.setItem(`${SCOPED_VAULT_PREFIX}${accountScope}`, JSON.stringify(state));
   } catch {
     // Ignore storage quota errors in restricted browsing contexts
+  }
+}
+
+export function loadScopedDeletedIds(accountScope: string): Record<string, string> {
+  if (typeof window === 'undefined' || !accountScope) return {};
+  try {
+    const raw = window.localStorage.getItem(`${SCOPED_DELETED_PREFIX}${accountScope}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveScopedDeletedIds(
+  accountScope: string,
+  deletedIds: Record<string, string>
+): void {
+  if (typeof window === 'undefined' || !accountScope) return;
+  try {
+    window.localStorage.setItem(
+      `${SCOPED_DELETED_PREFIX}${accountScope}`,
+      JSON.stringify(deletedIds)
+    );
+  } catch {
+    // Ignore storage quota errors
   }
 }
 
@@ -135,6 +185,65 @@ export async function fetchAllFromFirestore(uid: string): Promise<ShopDataState>
   };
 }
 
+/**
+ * Attaches real-time Firestore onSnapshot listeners scoped strictly to the verified user's UID
+ * so every device signed into that Gmail syncs instantly with zero data loss.
+ */
+export function subscribeToFirestoreShopData(
+  uid: string,
+  onCollectionUpdate: <K extends keyof ShopDataState>(key: K, items: ShopDataState[K]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const unsubs: Unsubscribe[] = [];
+
+  const attach = <
+    K extends keyof ShopDataState,
+    T extends { id: string; createdAt: string; updatedAt: string },
+  >(
+    colName: string,
+    stateKey: K,
+    transform?: (item: T) => T
+  ) => {
+    const q = query(collection(db, colName), where('ownerId', '==', uid), limit(100));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => {
+          const raw = d.data();
+          const base = {
+            ...raw,
+            id: d.id,
+            createdAt: toIsoString(raw.createdAt),
+            updatedAt: toIsoString(raw.updatedAt),
+          } as T;
+          return transform ? transform(base) : base;
+        });
+        onCollectionUpdate(stateKey, sortByCreatedDesc(list) as unknown as ShopDataState[K]);
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.LIST, colName);
+        } catch (wrapped) {
+          onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    );
+    unsubs.push(unsub);
+  };
+
+  attach('repairs', 'repairs', normalizeRepairTicket);
+  attach('accessories', 'accessories');
+  attach('devices', 'devices');
+  attach('credits', 'credits');
+  attach('cash_entries', 'cashEntries');
+
+  return () => {
+    for (const unsub of unsubs) {
+      unsub();
+    }
+  };
+}
+
 export async function createRepairInFirestore(ticket: RepairTicket): Promise<void> {
   const path = `repairs/${ticket.id}`;
   try {
@@ -151,6 +260,7 @@ export async function createRepairInFirestore(ticket: RepairTicket): Promise<voi
       notes: ticket.notes,
       warrantyMonths: ticket.warrantyMonths,
       warrantyEndsAt: ticket.warrantyEndsAt,
+      deliveredAt: ticket.deliveredAt ?? '',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -159,13 +269,46 @@ export async function createRepairInFirestore(ticket: RepairTicket): Promise<voi
   }
 }
 
-export async function updateRepairStatusInFirestore(id: string, status: RepairTicket['status']): Promise<void> {
-  const path = `repairs/${id}`;
+export async function updateRepairInFirestore(ticket: RepairTicket): Promise<void> {
+  const path = `repairs/${ticket.id}`;
   try {
-    await updateDoc(doc(db, 'repairs', id), {
-      status,
+    await updateDoc(doc(db, 'repairs', ticket.id), {
+      customerName: ticket.customerName,
+      phone: ticket.phone,
+      deviceModel: ticket.deviceModel,
+      imei: ticket.imei,
+      issue: ticket.issue,
+      estimatedPrice: ticket.estimatedPrice,
+      deposit: ticket.deposit,
+      status: ticket.status,
+      notes: ticket.notes,
+      warrantyMonths: ticket.warrantyMonths,
+      warrantyEndsAt: ticket.warrantyEndsAt,
+      deliveredAt: ticket.deliveredAt ?? '',
       updatedAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateRepairStatusInFirestore(
+  id: string,
+  status: RepairTicket['status'],
+  deliveredAt = '',
+  deposit?: number,
+  warrantyEndsAt?: string
+): Promise<void> {
+  const path = `repairs/${id}`;
+  try {
+    const patch: Record<string, unknown> = {
+      status,
+      deliveredAt,
+      updatedAt: serverTimestamp(),
+    };
+    if (deposit !== undefined) patch.deposit = deposit;
+    if (warrantyEndsAt !== undefined) patch.warrantyEndsAt = warrantyEndsAt;
+    await updateDoc(doc(db, 'repairs', id), patch);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -224,7 +367,10 @@ export async function createDeviceInFirestore(item: DeviceItem): Promise<void> {
   }
 }
 
-export async function updateDeviceStatusInFirestore(id: string, status: DeviceItem['status']): Promise<void> {
+export async function updateDeviceStatusInFirestore(
+  id: string,
+  status: DeviceItem['status']
+): Promise<void> {
   const path = `devices/${id}`;
   try {
     await updateDoc(doc(db, 'devices', id), {
@@ -291,6 +437,24 @@ export async function createCreditInFirestore(record: CreditRecord): Promise<voi
   }
 }
 
+export async function updateCreditInFirestore(record: CreditRecord): Promise<void> {
+  const path = `credits/${record.id}`;
+  try {
+    await updateDoc(doc(db, 'credits', record.id), {
+      customerName: record.customerName,
+      phone: record.phone,
+      description: record.description,
+      totalAmount: record.totalAmount,
+      paidAmount: record.paidAmount,
+      dueDate: record.dueDate,
+      status: record.status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function updateCreditPaymentInFirestore(
   id: string,
   paidAmount: number,
@@ -323,6 +487,22 @@ export async function createCashEntryInFirestore(entry: CashEntry): Promise<void
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCashEntryInFirestore(entry: CashEntry): Promise<void> {
+  const path = `cash_entries/${entry.id}`;
+  try {
+    await updateDoc(doc(db, 'cash_entries', entry.id), {
+      type: entry.type,
+      category: entry.category,
+      description: entry.description,
+      amount: entry.amount,
+      paymentMethod: entry.paymentMethod,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

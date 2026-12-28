@@ -22,6 +22,12 @@ import {
   parseUserAgentMetadata,
   sanitizeDeviceId,
 } from '../src/utils/deviceIdentity.ts';
+import {
+  buildAccountStorageScope,
+  buildOfflineToCloudMergePlan,
+  createEmptyShopData,
+} from '../src/utils/accountIsolation.ts';
+import type { ShopDataState } from '../src/types/shop.ts';
 import type {
   AdminDealerSummary,
   AuditLogEntry,
@@ -57,13 +63,23 @@ interface AuthenticatedRequest extends Request {
   authRole?: 'admin' | 'dealer';
   dealerRecord?: StoredDealerRecord;
   clientDeviceId?: string;
+  vaultEmail?: string;
+}
+
+interface StoredGmailVault {
+  email: string;
+  data: ShopDataState;
+  deletedIds: Record<string, string>;
+  updatedAt: string;
 }
 
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
   : path.resolve(process.cwd(), '.data');
 const STORE_FILE = path.resolve(DATA_DIR, 'dealer-network.json');
+const VAULTS_DIR = path.resolve(DATA_DIR, 'gmail-vaults');
 const MAX_TRACKED_DEVICES = 500;
+const MAX_VAULT_ITEMS_PER_COLLECTION = 1000;
 const ALLOWED_RESTRICT_MODULES = new Set([
   'teknik-servis',
   'aksesuar',
@@ -81,6 +97,87 @@ const dealerRateLimiter = new LoginRateLimiter(5, 5 * 60 * 1000);
 
 function ensureDirs(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(VAULTS_DIR, { recursive: true });
+}
+
+function getVaultFilePath(email: string): string | null {
+  const scope = buildAccountStorageScope(email);
+  if (!scope || !/^[a-z0-9_]+$/.test(scope)) return null;
+  const resolved = path.resolve(VAULTS_DIR, `${scope}.json`);
+  if (!resolved.startsWith(VAULTS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function sanitizeIncomingShopData(raw: unknown): ShopDataState {
+  const empty = createEmptyShopData();
+  if (!raw || typeof raw !== 'object') return empty;
+  const obj = raw as Partial<ShopDataState>;
+  const cleanArr = <T extends { id?: unknown }>(arr: unknown): T[] => {
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((item): item is T => Boolean(item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string'))
+      .slice(0, MAX_VAULT_ITEMS_PER_COLLECTION);
+  };
+  return {
+    repairs: cleanArr(obj.repairs),
+    accessories: cleanArr(obj.accessories),
+    devices: cleanArr(obj.devices),
+    sharedDevices: cleanArr(obj.sharedDevices),
+    credits: cleanArr(obj.credits),
+    cashEntries: cleanArr(obj.cashEntries),
+  };
+}
+
+function sanitizeDeletedIds(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 1000) break;
+    if (typeof k === 'string' && k.length > 0 && k.length <= 128 && typeof v === 'string' && v.length <= 48) {
+      result[k] = v;
+      count += 1;
+    }
+  }
+  return result;
+}
+
+function loadGmailVault(email: string): StoredGmailVault {
+  ensureDirs();
+  const filePath = getVaultFilePath(email);
+  if (!filePath || !fs.existsSync(filePath)) {
+    return {
+      email,
+      data: createEmptyShopData(),
+      deletedIds: {},
+      updatedAt: new Date(0).toISOString(),
+    };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<StoredGmailVault>;
+    return {
+      email,
+      data: sanitizeIncomingShopData(parsed.data),
+      deletedIds: sanitizeDeletedIds(parsed.deletedIds),
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    };
+  } catch {
+    return {
+      email,
+      data: createEmptyShopData(),
+      deletedIds: {},
+      updatedAt: new Date(0).toISOString(),
+    };
+  }
+}
+
+function saveGmailVault(vault: StoredGmailVault): void {
+  ensureDirs();
+  const filePath = getVaultFilePath(vault.email);
+  if (!filePath) return;
+  const tmpFile = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(vault), 'utf8');
+  fs.renameSync(tmpFile, filePath);
 }
 
 function defaultState(): DealerNetworkState {
@@ -1567,6 +1664,99 @@ export function createDealerNetworkRouter(): express.Router {
       SIGNING_KEY
     );
     res.json({ token });
+  });
+
+  // --- Authenticated Per-Gmail Real-Time Lossless Vault Sync (Admin OR Dealer own Gmail ONLY) ---
+  const authenticateVaultOwner = (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Senkronizasyon için oturum gerekli.', code: 'UNAUTHORIZED' });
+      return;
+    }
+    const payload = verifySessionToken(token, SIGNING_KEY);
+    if (!payload) {
+      res.status(401).json({ error: 'Oturum geçersiz veya süresi dolmuş.', code: 'SESSION_REVOKED' });
+      return;
+    }
+    if (payload.role === 'admin') {
+      if (payload.sv !== state.adminSessionVersion) {
+        res.status(401).json({ error: 'Yönetici oturumu geçersiz.', code: 'SESSION_REVOKED' });
+        return;
+      }
+      if (!state.adminEmail) {
+        res.status(400).json({ error: 'Yönetici Gmail adresi tanımlı değil.', code: 'NO_EMAIL' });
+        return;
+      }
+      req.authRole = 'admin';
+      req.vaultEmail = state.adminEmail;
+      req.clientDeviceId = getRequestDeviceId(req);
+      next();
+      return;
+    }
+    // Delegate full dealer security validation (ban/wipe/lock/kick)
+    requireDealer(req, res, () => {
+      if (!req.dealerRecord?.email) {
+        res.status(400).json({ error: 'Bayi Gmail adresi tanımlı değil.', code: 'NO_EMAIL' });
+        return;
+      }
+      req.vaultEmail = req.dealerRecord.email;
+      next();
+    });
+  };
+
+  router.get('/vault', authenticateVaultOwner, (req: AuthenticatedRequest, res) => {
+    const email = req.vaultEmail!;
+    const vault = loadGmailVault(email);
+    res.json({
+      ok: true,
+      email: vault.email,
+      data: vault.data,
+      deletedIds: vault.deletedIds,
+      updatedAt: vault.updatedAt,
+    });
+  });
+
+  router.put('/vault', authenticateVaultOwner, (req: AuthenticatedRequest, res) => {
+    const email = req.vaultEmail!;
+    if (req.authRole === 'dealer' && req.clientDeviceId) {
+      const dev = state.devices.find((d) => d.deviceId === req.clientDeviceId);
+      if (dev?.status === 'restricted' && dev.restriction?.readOnly) {
+        res.status(403).json({
+          error: dev.restriction.reason || 'Cihazınız salt okunur modda kısıtlandı.',
+          code: 'DEVICE_RESTRICTED',
+        });
+        return;
+      }
+    }
+
+    const incomingData = sanitizeIncomingShopData(req.body?.data);
+    const incomingDeletedIds = sanitizeDeletedIds(req.body?.deletedIds);
+    const current = loadGmailVault(email);
+    const ownerScope = `gmail_${buildAccountStorageScope(email)}`;
+
+    const plan = buildOfflineToCloudMergePlan(
+      current.data,
+      incomingData,
+      ownerScope,
+      current.deletedIds,
+      incomingDeletedIds
+    );
+
+    const updatedVault: StoredGmailVault = {
+      email,
+      data: plan.merged,
+      deletedIds: plan.mergedDeletedIds,
+      updatedAt: new Date().toISOString(),
+    };
+    saveGmailVault(updatedVault);
+
+    res.json({
+      ok: true,
+      email: updatedVault.email,
+      data: updatedVault.data,
+      deletedIds: updatedVault.deletedIds,
+      updatedAt: updatedVault.updatedAt,
+    });
   });
 
   return router;

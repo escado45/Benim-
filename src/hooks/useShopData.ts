@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth, signInWithGoogle, signOutUser } from '../firebase';
 import {
@@ -10,24 +10,35 @@ import {
   createSharedDeviceInFirestore,
   deleteDocFromFirestore,
   fetchAllFromFirestore,
+  loadScopedDeletedIds,
   loadScopedLocalShopData,
+  normalizeRepairTicket,
+  saveScopedDeletedIds,
   saveScopedLocalShopData,
+  subscribeToFirestoreShopData,
   updateAccessoryStockInFirestore,
+  updateCashEntryInFirestore,
+  updateCreditInFirestore,
   updateCreditPaymentInFirestore,
   updateDeviceStatusInFirestore,
+  updateRepairInFirestore,
   updateRepairStatusInFirestore,
   updateSharedDeviceStatusInFirestore,
 } from '../services/shopStore';
+import { syncGmailVault } from '../services/dealerNetworkApi';
 import {
   buildAccountStorageScope,
   buildOfflineToCloudMergePlan,
   createEmptyShopData,
   evaluateGmailSyncBinding,
+  mergeDeletedTombstones,
 } from '../utils/accountIsolation';
 import {
   applyCreditPayment,
   calculateWarrantyEndDate,
   generateRecordId,
+  getRepairAutoCashId,
+  getRepairAutoCreditId,
   getRepairRemainingBalance,
 } from '../utils/shopLogic';
 import {
@@ -46,6 +57,7 @@ import type {
   CashEntry,
   CashType,
   CreditRecord,
+  CreditStatus,
   DeviceCondition,
   DeviceItem,
   DeviceStatus,
@@ -58,7 +70,20 @@ import type {
   WarrantyMonths,
 } from '../types/shop';
 
-export function useShopData(boundEmail: string | null) {
+function buildRepairCreditDescription(issue: string): string {
+  const clean = issue.trim();
+  if (!clean) return 'Teknik Servis İşlem Ücreti';
+  return `Teknik Servis: ${clean}`.slice(0, 250);
+}
+
+function buildRepairCashDescription(customerName: string, issue: string): string {
+  const name = customerName.trim() || 'İsimsiz Müşteri';
+  const cleanIssue = issue.trim();
+  const full = cleanIssue ? `${name} — ${cleanIssue}` : `${name} — Teknik Servis Teslimi`;
+  return full.slice(0, 250);
+}
+
+export function useShopData(boundEmail: string | null, sessionToken: string | null = null) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
@@ -68,7 +93,7 @@ export function useShopData(boundEmail: string | null) {
     [boundEmail, user]
   );
 
-  // Cloud sync is strictly gated: ONLY enabled when verified Firebase Google email === logged-in Admin/Dealer bound Gmail
+  // Layer 1: Firestore real-time cloud sync (verified Firebase Google email === bound Gmail)
   const isCloudVerified = syncEval.canSyncCloud;
   const activeOwnerId =
     isCloudVerified && user
@@ -87,9 +112,21 @@ export function useShopData(boundEmail: string | null) {
     accountScope ? loadRepairPhotos(accountScope) : {}
   );
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isServerVaultSynced, setIsServerVaultSynced] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const dataRef = useRef<ShopDataState>(data);
+  const deletedIdsRef = useRef<Record<string, string>>(
+    accountScope ? loadScopedDeletedIds(accountScope) : {}
+  );
+  const vaultPushTimerRef = useRef<number | null>(null);
+  const vaultSyncInFlightRef = useRef(false);
+
+  useEffect(() => {
+    dataRef.current = data;
+  }, [data]);
 
   const showNotice = useCallback((msg: string) => {
     setStatusMessage(msg);
@@ -101,57 +138,142 @@ export function useShopData(boundEmail: string | null) {
     return () => window.clearTimeout(timer);
   }, [statusMessage]);
 
+  const pushServerVaultNow = useCallback(
+    async (overrideData?: ShopDataState, overrideDeleted?: Record<string, string>) => {
+      if (!sessionToken || !accountScope) return false;
+      if (vaultSyncInFlightRef.current) return false;
+      vaultSyncInFlightRef.current = true;
+      try {
+        const localData = overrideData ?? dataRef.current;
+        const localDeleted = overrideDeleted ?? deletedIdsRef.current;
+        const res = await syncGmailVault(sessionToken, localData, localDeleted);
+        if (!res || !res.ok || !res.data) return false;
+
+        const normalizedRemote: ShopDataState = {
+          ...res.data,
+          repairs: (res.data.repairs ?? []).map((r) => normalizeRepairTicket(r)),
+        };
+        const mergedDeleted = mergeDeletedTombstones(res.deletedIds, deletedIdsRef.current);
+        const plan = buildOfflineToCloudMergePlan(
+          normalizedRemote,
+          dataRef.current,
+          activeOwnerId,
+          res.deletedIds,
+          mergedDeleted
+        );
+
+        deletedIdsRef.current = plan.mergedDeletedIds;
+        saveScopedDeletedIds(accountScope, plan.mergedDeletedIds);
+        dataRef.current = plan.merged;
+        setData(plan.merged);
+        saveScopedLocalShopData(accountScope, plan.merged);
+        setIsServerVaultSynced(true);
+        setLastSyncedAt(res.updatedAt || new Date().toISOString());
+        return true;
+      } catch {
+        return false;
+      } finally {
+        vaultSyncInFlightRef.current = false;
+      }
+    },
+    [accountScope, activeOwnerId, sessionToken]
+  );
+
+  const scheduleServerVaultPush = useCallback(() => {
+    if (!sessionToken || !accountScope) return;
+    if (vaultPushTimerRef.current !== null) {
+      window.clearTimeout(vaultPushTimerRef.current);
+    }
+    vaultPushTimerRef.current = window.setTimeout(() => {
+      vaultPushTimerRef.current = null;
+      void pushServerVaultNow();
+    }, 250);
+  }, [accountScope, pushServerVaultNow, sessionToken]);
+
+  useEffect(() => {
+    return () => {
+      if (vaultPushTimerRef.current !== null) {
+        window.clearTimeout(vaultPushTimerRef.current);
+      }
+    };
+  }, []);
+
+  const recordDeletedTombstone = useCallback(
+    (id: string, nowIso?: string) => {
+      if (!accountScope || !id) return;
+      const next = {
+        ...deletedIdsRef.current,
+        [id]: nowIso ?? new Date().toISOString(),
+      };
+      deletedIdsRef.current = next;
+      saveScopedDeletedIds(accountScope, next);
+    },
+    [accountScope]
+  );
+
+  const clearDeletedTombstone = useCallback(
+    (id: string) => {
+      if (!accountScope || !id || !(id in deletedIdsRef.current)) return;
+      const next = { ...deletedIdsRef.current };
+      delete next[id];
+      deletedIdsRef.current = next;
+      saveScopedDeletedIds(accountScope, next);
+    },
+    [accountScope]
+  );
+
   const updateState = useCallback(
-    (updater: (prev: ShopDataState) => ShopDataState) => {
+    (updater: (prev: ShopDataState) => ShopDataState, options?: { skipVaultPush?: boolean }) => {
       setData((prev) => {
         const next = updater(prev);
+        dataRef.current = next;
         if (accountScope) {
           saveScopedLocalShopData(accountScope, next);
         }
         return next;
       });
-    },
-    [accountScope]
-  );
-
-  const pushPendingOfflineRecords = useCallback(async (pending: ShopDataState) => {
-    const tasks: Promise<void>[] = [];
-    for (const r of pending.repairs) tasks.push(createRepairInFirestore(r));
-    for (const a of pending.accessories) tasks.push(createAccessoryInFirestore(a));
-    for (const d of pending.devices) tasks.push(createDeviceInFirestore(d));
-    for (const s of pending.sharedDevices) tasks.push(createSharedDeviceInFirestore(s));
-    for (const c of pending.credits) tasks.push(createCreditInFirestore(c));
-    for (const e of pending.cashEntries) tasks.push(createCashEntryInFirestore(e));
-    if (tasks.length > 0) {
-      await Promise.allSettled(tasks);
-    }
-  }, []);
-
-  const loadCloudData = useCallback(
-    async (uid: string, scope: string) => {
-      if (!scope) return;
-      setIsSyncing(true);
-      setErrorBanner(null);
-      const localVault = loadScopedLocalShopData(scope);
-      setData(localVault);
-      try {
-        const cloudData = await fetchAllFromFirestore(uid);
-        const plan = buildOfflineToCloudMergePlan(cloudData, localVault, uid);
-        await pushPendingOfflineRecords(plan.pendingUpload);
-        setData(plan.merged);
-        saveScopedLocalShopData(scope, plan.merged);
-        setLastSyncedAt(new Date().toISOString());
-      } catch (err) {
-        setErrorBanner(
-          err instanceof Error
-            ? 'Bulut verileri alınırken hata oluştu. Lütfen Yenile butonunu deneyin.'
-            : 'Bulut bağlantısı kurulamadı.'
-        );
-      } finally {
-        setIsSyncing(false);
+      if (!options?.skipVaultPush) {
+        scheduleServerVaultPush();
       }
     },
-    [pushPendingOfflineRecords]
+    [accountScope, scheduleServerVaultPush]
+  );
+
+  const applyPendingFirestorePlan = useCallback(
+    async (plan: ReturnType<typeof buildOfflineToCloudMergePlan>) => {
+      const tasks: Promise<void>[] = [];
+      for (const r of plan.pendingUpload.repairs) tasks.push(createRepairInFirestore(r));
+      for (const a of plan.pendingUpload.accessories) tasks.push(createAccessoryInFirestore(a));
+      for (const d of plan.pendingUpload.devices) tasks.push(createDeviceInFirestore(d));
+      for (const s of plan.pendingUpload.sharedDevices) tasks.push(createSharedDeviceInFirestore(s));
+      for (const c of plan.pendingUpload.credits) tasks.push(createCreditInFirestore(c));
+      for (const e of plan.pendingUpload.cashEntries) tasks.push(createCashEntryInFirestore(e));
+
+      for (const r of plan.pendingUpdates.repairs) tasks.push(updateRepairInFirestore(r));
+      for (const a of plan.pendingUpdates.accessories)
+        tasks.push(updateAccessoryStockInFirestore(a.id, a.stock));
+      for (const d of plan.pendingUpdates.devices)
+        tasks.push(updateDeviceStatusInFirestore(d.id, d.status));
+      for (const s of plan.pendingUpdates.sharedDevices)
+        tasks.push(updateSharedDeviceStatusInFirestore(s.id, s.status));
+      for (const c of plan.pendingUpdates.credits) tasks.push(updateCreditInFirestore(c));
+      for (const e of plan.pendingUpdates.cashEntries) tasks.push(updateCashEntryInFirestore(e));
+
+      for (const id of plan.pendingDeletes.repairs) tasks.push(deleteDocFromFirestore('repairs', id));
+      for (const id of plan.pendingDeletes.accessories)
+        tasks.push(deleteDocFromFirestore('accessories', id));
+      for (const id of plan.pendingDeletes.devices) tasks.push(deleteDocFromFirestore('devices', id));
+      for (const id of plan.pendingDeletes.sharedDevices)
+        tasks.push(deleteDocFromFirestore('shared_devices', id));
+      for (const id of plan.pendingDeletes.credits) tasks.push(deleteDocFromFirestore('credits', id));
+      for (const id of plan.pendingDeletes.cashEntries)
+        tasks.push(deleteDocFromFirestore('cash_entries', id));
+
+      if (tasks.length > 0) {
+        await Promise.allSettled(tasks);
+      }
+    },
+    []
   );
 
   // Listen to Firebase Auth state
@@ -163,47 +285,173 @@ export function useShopData(boundEmail: string | null) {
     return unsub;
   }, []);
 
-  // Strictly isolate vault & photos whenever boundEmail or verified Google match changes
+  // Strictly isolate vault & photos + attach real-time Firestore & Server Per-Gmail Vault Sync
   useEffect(() => {
     setErrorBanner(null);
     setStatusMessage(null);
+    setIsServerVaultSynced(false);
+
     if (!accountScope) {
-      setData(createEmptyShopData());
+      const empty = createEmptyShopData();
+      dataRef.current = empty;
+      deletedIdsRef.current = {};
+      setData(empty);
       setAccessoryPhotos({});
       setRepairPhotos({});
       setLastSyncedAt(null);
       return;
     }
 
+    const localVault = loadScopedLocalShopData(accountScope);
+    const localDeleted = loadScopedDeletedIds(accountScope);
+    dataRef.current = localVault;
+    deletedIdsRef.current = localDeleted;
+    setData(localVault);
     setAccessoryPhotos(loadAccessoryPhotos(accountScope));
     setRepairPhotos(loadRepairPhotos(accountScope));
 
-    if (isCloudVerified && user) {
-      void loadCloudData(user.uid, accountScope);
-    } else {
-      setData(loadScopedLocalShopData(accountScope));
-      setLastSyncedAt(null);
-    }
-  }, [accountScope, isCloudVerified, loadCloudData, user]);
+    let cancelled = false;
+    let unsubFirestore: (() => void) | null = null;
+
+    const initRealtimeSync = async () => {
+      // 1. Immediate lossless Server Per-Gmail Vault sync (works in both Web & Android APK!)
+      if (sessionToken) {
+        await pushServerVaultNow(dataRef.current, deletedIdsRef.current);
+      }
+
+      // 2. Real-time Firestore sync if verified Google email matches bound Gmail
+      if (!cancelled && isCloudVerified && user) {
+        setIsSyncing(true);
+        try {
+          const cloudData = await fetchAllFromFirestore(user.uid);
+          if (cancelled) return;
+          const plan = buildOfflineToCloudMergePlan(
+            cloudData,
+            dataRef.current,
+            user.uid,
+            {},
+            deletedIdsRef.current
+          );
+          await applyPendingFirestorePlan(plan);
+          if (cancelled) return;
+
+          deletedIdsRef.current = plan.mergedDeletedIds;
+          saveScopedDeletedIds(accountScope, plan.mergedDeletedIds);
+          dataRef.current = plan.merged;
+          setData(plan.merged);
+          saveScopedLocalShopData(accountScope, plan.merged);
+          setLastSyncedAt(new Date().toISOString());
+
+          unsubFirestore = subscribeToFirestoreShopData(
+            user.uid,
+            (key, items) => {
+              if (cancelled) return;
+              setData((prev) => {
+                const next: ShopDataState = { ...prev, [key]: items };
+                dataRef.current = next;
+                saveScopedLocalShopData(accountScope, next);
+                return next;
+              });
+              setLastSyncedAt(new Date().toISOString());
+              scheduleServerVaultPush();
+            },
+            () => {
+              if (!cancelled) {
+                setErrorBanner(
+                  'Bulut senkronizasyonu geçici olarak kesildi. Bağlantı dönünce otomatik eşitlenecek.'
+                );
+              }
+            }
+          );
+        } catch (err) {
+          if (!cancelled) {
+            setErrorBanner(
+              err instanceof Error
+                ? 'Bulut verileri alınırken hata oluştu. Lütfen Yenile butonunu deneyin.'
+                : 'Bulut bağlantısı kurulamadı.'
+            );
+          }
+        } finally {
+          if (!cancelled) setIsSyncing(false);
+        }
+      }
+    };
+
+    void initRealtimeSync();
+
+    // Background real-time polling + focus/online sync for Server Per-Gmail Vault (8s interval)
+    const pollInterval = sessionToken
+      ? window.setInterval(() => {
+          if (document.visibilityState === 'hidden') return;
+          void pushServerVaultNow();
+        }, 8_000)
+      : null;
+
+    const handleVisibilityOrOnline = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (sessionToken) {
+        void pushServerVaultNow();
+      }
+    };
+    window.addEventListener('online', handleVisibilityOrOnline);
+    window.addEventListener('focus', handleVisibilityOrOnline);
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+
+    return () => {
+      cancelled = true;
+      unsubFirestore?.();
+      if (pollInterval !== null) window.clearInterval(pollInterval);
+      window.removeEventListener('online', handleVisibilityOrOnline);
+      window.removeEventListener('focus', handleVisibilityOrOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+    };
+  }, [
+    accountScope,
+    applyPendingFirestorePlan,
+    isCloudVerified,
+    pushServerVaultNow,
+    scheduleServerVaultPush,
+    sessionToken,
+    user,
+  ]);
 
   const refreshData = useCallback(async () => {
     if (!accountScope) return;
     setIsSyncing(true);
     setErrorBanner(null);
     try {
+      let syncedAny = false;
+      if (sessionToken) {
+        const ok = await pushServerVaultNow(dataRef.current, deletedIdsRef.current);
+        if (ok) syncedAny = true;
+      }
+
       if (isCloudVerified && user) {
-        const localVault = loadScopedLocalShopData(accountScope);
         const fresh = await fetchAllFromFirestore(user.uid);
-        const plan = buildOfflineToCloudMergePlan(fresh, localVault, user.uid);
-        await pushPendingOfflineRecords(plan.pendingUpload);
+        const plan = buildOfflineToCloudMergePlan(
+          fresh,
+          dataRef.current,
+          user.uid,
+          {},
+          deletedIdsRef.current
+        );
+        await applyPendingFirestorePlan(plan);
+        deletedIdsRef.current = plan.mergedDeletedIds;
+        saveScopedDeletedIds(accountScope, plan.mergedDeletedIds);
+        dataRef.current = plan.merged;
         setData(plan.merged);
         saveScopedLocalShopData(accountScope, plan.merged);
         setLastSyncedAt(new Date().toISOString());
-        showNotice(`${syncEval.boundEmail} Gmail verileri eşitlendi`);
+        syncedAny = true;
+      }
+
+      if (syncedAny) {
+        showNotice(`${syncEval.boundEmail} Gmail verileri kayıpsız eşitlendi`);
       } else {
         const local = loadScopedLocalShopData(accountScope);
+        dataRef.current = local;
         setData(local);
-        await new Promise((r) => window.setTimeout(r, 250));
+        await new Promise((r) => window.setTimeout(r, 200));
         showNotice('Hesap verileri yenilendi');
       }
     } catch {
@@ -211,7 +459,16 @@ export function useShopData(boundEmail: string | null) {
     } finally {
       setIsSyncing(false);
     }
-  }, [accountScope, isCloudVerified, pushPendingOfflineRecords, showNotice, syncEval.boundEmail, user]);
+  }, [
+    accountScope,
+    applyPendingFirestorePlan,
+    isCloudVerified,
+    pushServerVaultNow,
+    sessionToken,
+    showNotice,
+    syncEval.boundEmail,
+    user,
+  ]);
 
   useEffect(() => {
     if (syncEval.boundEmail) {
@@ -304,7 +561,9 @@ export function useShopData(boundEmail: string | null) {
         }
         const empty = createEmptyShopData();
         const restored: ShopDataState = {
-          repairs: Array.isArray(parsed.data.repairs) ? parsed.data.repairs : empty.repairs,
+          repairs: Array.isArray(parsed.data.repairs)
+            ? parsed.data.repairs.map((r) => normalizeRepairTicket(r))
+            : empty.repairs,
           accessories: Array.isArray(parsed.data.accessories)
             ? parsed.data.accessories
             : empty.accessories,
@@ -317,8 +576,10 @@ export function useShopData(boundEmail: string | null) {
             ? parsed.data.cashEntries
             : empty.cashEntries,
         };
+        dataRef.current = restored;
         setData(restored);
         saveScopedLocalShopData(accountScope, restored);
+        scheduleServerVaultPush();
 
         if (parsed.accessoryPhotos && typeof parsed.accessoryPhotos === 'object') {
           for (const [id, photo] of Object.entries(parsed.accessoryPhotos)) {
@@ -343,13 +604,15 @@ export function useShopData(boundEmail: string | null) {
         setErrorBanner('Yedek dosyası okunamadı. Lütfen geçerli bir Cadde GSM yedeği seçin.');
       }
     },
-    [accountScope, showNotice, syncEval.boundEmail]
+    [accountScope, scheduleServerVaultPush, showNotice, syncEval.boundEmail]
   );
 
   const handleSignOut = useCallback(async () => {
     try {
       await signOutUser();
-      setData(accountScope ? loadScopedLocalShopData(accountScope) : createEmptyShopData());
+      const local = accountScope ? loadScopedLocalShopData(accountScope) : createEmptyShopData();
+      dataRef.current = local;
+      setData(local);
       setLastSyncedAt(null);
       showNotice('Gmail bulut bağlantısı ayrıldı');
     } catch {
@@ -360,6 +623,7 @@ export function useShopData(boundEmail: string | null) {
   // --- Cash Entry Helper ---
   const addCashEntry = useCallback(
     async (input: {
+      id?: string;
       type: CashType;
       category: CashCategory;
       description: string;
@@ -367,8 +631,10 @@ export function useShopData(boundEmail: string | null) {
       paymentMethod: PaymentMethod;
     }) => {
       const now = new Date().toISOString();
+      const entryId = input.id ?? generateRecordId('csh');
+      clearDeletedTombstone(entryId);
       const entry: CashEntry = {
-        id: generateRecordId('csh'),
+        id: entryId,
         ownerId: activeOwnerId,
         type: input.type,
         category: input.category,
@@ -380,18 +646,19 @@ export function useShopData(boundEmail: string | null) {
       };
       updateState((prev) => ({
         ...prev,
-        cashEntries: [entry, ...prev.cashEntries],
+        cashEntries: [entry, ...prev.cashEntries.filter((e) => e.id !== entryId)],
       }));
       if (isCloudVerified) {
         await createCashEntryInFirestore(entry);
       }
       return entry;
     },
-    [activeOwnerId, isCloudVerified, updateState]
+    [activeOwnerId, clearDeletedTombstone, isCloudVerified, updateState]
   );
 
   const deleteCashEntry = useCallback(
     async (id: string) => {
+      recordDeletedTombstone(id);
       updateState((prev) => ({
         ...prev,
         cashEntries: prev.cashEntries.filter((e) => e.id !== id),
@@ -401,10 +668,13 @@ export function useShopData(boundEmail: string | null) {
       }
       showNotice('Kasa hareketi silindi');
     },
-    [isCloudVerified, showNotice, updateState]
+    [isCloudVerified, recordDeletedTombstone, showNotice, updateState]
   );
 
   // --- Teknik Servis ---
+  // New repair starts as "İşlemde" (not delivered).
+  // Fee > 0 is automatically held in Veresiye Defteri until "Teslim Edildi" is clicked,
+  // and ZERO profit is recorded in Kasa until delivered.
   const addRepair = useCallback(
     async (input: {
       customerName: string;
@@ -413,13 +683,13 @@ export function useShopData(boundEmail: string | null) {
       fee: number;
       warrantyMonths: WarrantyMonths;
       photos: string[];
-      recordToCash: boolean;
     }) => {
       const now = new Date().toISOString();
-      const fee = Math.round(input.fee);
+      const fee = Math.max(0, Math.round(Number.isFinite(input.fee) ? input.fee : 0));
       const warrantyEndsAt = calculateWarrantyEndDate(now, input.warrantyMonths);
+      const ticketId = generateRecordId('rep');
       const ticket: RepairTicket = {
-        id: generateRecordId('rep'),
+        id: ticketId,
         ownerId: activeOwnerId,
         customerName: input.customerName.trim(),
         phone: input.phone.trim(),
@@ -427,37 +697,355 @@ export function useShopData(boundEmail: string | null) {
         imei: '',
         issue: input.issue.trim(),
         estimatedPrice: fee,
-        deposit: fee,
-        status: 'Teslim Edildi',
+        deposit: 0,
+        status: 'İşlemde',
         notes: '',
         warrantyMonths: input.warrantyMonths,
         warrantyEndsAt,
+        deliveredAt: '',
         createdAt: now,
         updatedAt: now,
       };
+
+      const autoCredit: CreditRecord | null =
+        fee > 0
+          ? {
+              id: getRepairAutoCreditId(ticketId),
+              ownerId: activeOwnerId,
+              customerName: ticket.customerName || 'İsimsiz Müşteri',
+              phone: ticket.phone,
+              description: buildRepairCreditDescription(ticket.issue),
+              totalAmount: fee,
+              paidAmount: 0,
+              dueDate: '',
+              status: 'Açık',
+              createdAt: now,
+              updatedAt: now,
+            }
+          : null;
+
+      if (autoCredit) {
+        clearDeletedTombstone(autoCredit.id);
+      }
       if (input.photos.length > 0 && accountScope) {
         setRepairPhotos(saveRepairPhotos(accountScope, ticket.id, input.photos));
       }
+
       updateState((prev) => ({
         ...prev,
         repairs: [ticket, ...prev.repairs],
+        credits: autoCredit
+          ? [autoCredit, ...prev.credits.filter((c) => c.id !== autoCredit.id)]
+          : prev.credits,
       }));
+
       if (isCloudVerified) {
         await createRepairInFirestore(ticket);
+        if (autoCredit) {
+          await createCreditInFirestore(autoCredit);
+        }
       }
-      if (input.recordToCash && fee > 0) {
-        await addCashEntry({
-          type: 'Gelir',
-          category: 'Teknik Servis',
-          description: `${ticket.customerName} — ${ticket.issue}`,
-          amount: fee,
-          paymentMethod: 'Nakit',
-        });
-      }
-      showNotice('Servis kaydı oluşturuldu');
+
+      showNotice(
+        autoCredit
+          ? 'Servis kaydı oluşturuldu · Ücret Veresiye Defterine eklendi'
+          : 'Servis kaydı oluşturuldu'
+      );
       return ticket;
     },
-    [accountScope, activeOwnerId, addCashEntry, isCloudVerified, showNotice, updateState]
+    [accountScope, activeOwnerId, clearDeletedTombstone, isCloudVerified, showNotice, updateState]
+  );
+
+  const updateRepair = useCallback(
+    async (
+      existing: RepairTicket,
+      input: {
+        customerName: string;
+        phone: string;
+        issue: string;
+        fee: number;
+        warrantyMonths: WarrantyMonths;
+        photos: string[];
+      }
+    ) => {
+      const now = new Date().toISOString();
+      const fee = Math.max(0, Math.round(Number.isFinite(input.fee) ? input.fee : 0));
+      const warrantyBaseIso = existing.deliveredAt || existing.createdAt || now;
+      const warrantyEndsAt = calculateWarrantyEndDate(warrantyBaseIso, input.warrantyMonths);
+      const isDelivered = existing.status === 'Teslim Edildi';
+
+      const updatedTicket: RepairTicket = {
+        ...existing,
+        customerName: input.customerName.trim(),
+        phone: input.phone.trim(),
+        issue: input.issue.trim(),
+        estimatedPrice: fee,
+        deposit: isDelivered ? fee : existing.deposit,
+        warrantyMonths: input.warrantyMonths,
+        warrantyEndsAt,
+        updatedAt: now,
+      };
+
+      if (accountScope) {
+        if (input.photos.length > 0) {
+          setRepairPhotos(saveRepairPhotos(accountScope, existing.id, input.photos));
+        } else {
+          setRepairPhotos(removeRepairPhotos(accountScope, existing.id));
+        }
+      }
+
+      const autoCreditId = getRepairAutoCreditId(existing.id);
+      const autoCashId = getRepairAutoCashId(existing.id);
+      const existingCredit = dataRef.current.credits.find((c) => c.id === autoCreditId);
+      const existingCash = dataRef.current.cashEntries.find((e) => e.id === autoCashId);
+
+      let creditToCreate: CreditRecord | null = null;
+      let creditToUpdate: CreditRecord | null = null;
+      let creditIdToDelete: string | null = null;
+
+      let cashToCreate: CashEntry | null = null;
+      let cashToUpdate: CashEntry | null = null;
+      let cashIdToDelete: string | null = null;
+
+      if (!isDelivered) {
+        if (fee > 0) {
+          if (existingCredit) {
+            const clampedPaid = Math.min(existingCredit.paidAmount, fee);
+            const nextCreditStatus: CreditStatus =
+              clampedPaid >= fee ? 'Kapandı' : clampedPaid > 0 ? 'Kısmi' : 'Açık';
+            creditToUpdate = {
+              ...existingCredit,
+              customerName: updatedTicket.customerName || 'İsimsiz Müşteri',
+              phone: updatedTicket.phone,
+              description: buildRepairCreditDescription(updatedTicket.issue),
+              totalAmount: fee,
+              paidAmount: clampedPaid,
+              status: nextCreditStatus,
+              updatedAt: now,
+            };
+          } else {
+            clearDeletedTombstone(autoCreditId);
+            creditToCreate = {
+              id: autoCreditId,
+              ownerId: activeOwnerId,
+              customerName: updatedTicket.customerName || 'İsimsiz Müşteri',
+              phone: updatedTicket.phone,
+              description: buildRepairCreditDescription(updatedTicket.issue),
+              totalAmount: fee,
+              paidAmount: 0,
+              dueDate: '',
+              status: 'Açık',
+              createdAt: now,
+              updatedAt: now,
+            };
+          }
+        } else if (existingCredit && existingCredit.paidAmount === 0) {
+          creditIdToDelete = autoCreditId;
+          recordDeletedTombstone(autoCreditId, now);
+        }
+      } else {
+        // Already delivered: keep linked Kasa entry synchronized if fee/description changed
+        const paidViaCredit = existingCredit?.paidAmount ?? 0;
+        const cashAmount = Math.max(0, fee - (existingCredit ? Math.min(paidViaCredit, fee) : 0));
+        if (cashAmount > 0) {
+          if (existingCash) {
+            cashToUpdate = {
+              ...existingCash,
+              amount: cashAmount,
+              description: buildRepairCashDescription(
+                updatedTicket.customerName,
+                updatedTicket.issue
+              ),
+              updatedAt: now,
+            };
+          } else {
+            clearDeletedTombstone(autoCashId);
+            cashToCreate = {
+              id: autoCashId,
+              ownerId: activeOwnerId,
+              type: 'Gelir',
+              category: 'Teknik Servis',
+              description: buildRepairCashDescription(
+                updatedTicket.customerName,
+                updatedTicket.issue
+              ),
+              amount: cashAmount,
+              paymentMethod: 'Nakit',
+              createdAt: existing.deliveredAt || now,
+              updatedAt: now,
+            };
+          }
+        } else if (existingCash) {
+          cashIdToDelete = autoCashId;
+          recordDeletedTombstone(autoCashId, now);
+        }
+      }
+
+      updateState((prev) => {
+        let nextCredits = prev.credits;
+        if (creditToCreate) {
+          nextCredits = [creditToCreate, ...nextCredits.filter((c) => c.id !== creditToCreate!.id)];
+        } else if (creditToUpdate) {
+          nextCredits = nextCredits.map((c) => (c.id === creditToUpdate!.id ? creditToUpdate! : c));
+        } else if (creditIdToDelete) {
+          nextCredits = nextCredits.filter((c) => c.id !== creditIdToDelete);
+        }
+
+        let nextCash = prev.cashEntries;
+        if (cashToCreate) {
+          nextCash = [cashToCreate, ...nextCash.filter((e) => e.id !== cashToCreate!.id)];
+        } else if (cashToUpdate) {
+          nextCash = nextCash.map((e) => (e.id === cashToUpdate!.id ? cashToUpdate! : e));
+        } else if (cashIdToDelete) {
+          nextCash = nextCash.filter((e) => e.id !== cashIdToDelete);
+        }
+
+        return {
+          ...prev,
+          repairs: prev.repairs.map((r) => (r.id === existing.id ? updatedTicket : r)),
+          credits: nextCredits,
+          cashEntries: nextCash,
+        };
+      });
+
+      if (isCloudVerified) {
+        await updateRepairInFirestore(updatedTicket);
+        if (creditToCreate) await createCreditInFirestore(creditToCreate);
+        if (creditToUpdate) await updateCreditInFirestore(creditToUpdate);
+        if (creditIdToDelete) await deleteDocFromFirestore('credits', creditIdToDelete);
+        if (cashToCreate) await createCashEntryInFirestore(cashToCreate);
+        if (cashToUpdate) await updateCashEntryInFirestore(cashToUpdate);
+        if (cashIdToDelete) await deleteDocFromFirestore('cash_entries', cashIdToDelete);
+      }
+
+      showNotice('Servis kaydı güncellendi');
+      return updatedTicket;
+    },
+    [
+      accountScope,
+      activeOwnerId,
+      clearDeletedTombstone,
+      isCloudVerified,
+      recordDeletedTombstone,
+      showNotice,
+      updateState,
+    ]
+  );
+
+  const deliverRepair = useCallback(
+    async (ticket: RepairTicket, paymentMethod: PaymentMethod = 'Nakit') => {
+      if (ticket.status === 'Teslim Edildi') return;
+      const now = new Date().toISOString();
+      const warrantyEndsAt = calculateWarrantyEndDate(now, ticket.warrantyMonths);
+      const deliveredTicket: RepairTicket = {
+        ...ticket,
+        status: 'Teslim Edildi',
+        deliveredAt: now,
+        deposit: ticket.estimatedPrice,
+        warrantyEndsAt,
+        updatedAt: now,
+      };
+
+      const autoCreditId = getRepairAutoCreditId(ticket.id);
+      const autoCashId = getRepairAutoCashId(ticket.id);
+      const linkedCredit = dataRef.current.credits.find((c) => c.id === autoCreditId);
+
+      const alreadyPaid = linkedCredit?.paidAmount ?? 0;
+      const remainingToCollect = Math.max(0, ticket.estimatedPrice - alreadyPaid);
+
+      let deleteLinkedCredit = false;
+      let closeLinkedCredit: CreditRecord | null = null;
+      if (linkedCredit) {
+        if (alreadyPaid === 0) {
+          deleteLinkedCredit = true;
+          recordDeletedTombstone(autoCreditId, now);
+        } else if (linkedCredit.status !== 'Kapandı') {
+          closeLinkedCredit = {
+            ...linkedCredit,
+            paidAmount: linkedCredit.totalAmount,
+            status: 'Kapandı',
+            updatedAt: now,
+          };
+        }
+      }
+
+      const cashEntry: CashEntry | null =
+        remainingToCollect > 0
+          ? {
+              id: autoCashId,
+              ownerId: activeOwnerId,
+              type: 'Gelir',
+              category: 'Teknik Servis',
+              description: buildRepairCashDescription(ticket.customerName, ticket.issue),
+              amount: remainingToCollect,
+              paymentMethod,
+              createdAt: now,
+              updatedAt: now,
+            }
+          : null;
+
+      if (cashEntry) {
+        clearDeletedTombstone(cashEntry.id);
+      }
+
+      updateState((prev) => {
+        let nextCredits = prev.credits;
+        if (deleteLinkedCredit) {
+          nextCredits = nextCredits.filter((c) => c.id !== autoCreditId);
+        } else if (closeLinkedCredit) {
+          nextCredits = nextCredits.map((c) =>
+            c.id === closeLinkedCredit!.id ? closeLinkedCredit! : c
+          );
+        }
+
+        const nextCash = cashEntry
+          ? [cashEntry, ...prev.cashEntries.filter((e) => e.id !== cashEntry.id)]
+          : prev.cashEntries;
+
+        return {
+          ...prev,
+          repairs: prev.repairs.map((r) => (r.id === ticket.id ? deliveredTicket : r)),
+          credits: nextCredits,
+          cashEntries: nextCash,
+        };
+      });
+
+      if (isCloudVerified) {
+        await updateRepairStatusInFirestore(
+          ticket.id,
+          'Teslim Edildi',
+          now,
+          ticket.estimatedPrice,
+          warrantyEndsAt
+        );
+        if (deleteLinkedCredit) {
+          await deleteDocFromFirestore('credits', autoCreditId);
+        } else if (closeLinkedCredit) {
+          await updateCreditPaymentInFirestore(
+            closeLinkedCredit.id,
+            closeLinkedCredit.paidAmount,
+            closeLinkedCredit.status
+          );
+        }
+        if (cashEntry) {
+          await createCashEntryInFirestore(cashEntry);
+        }
+      }
+
+      showNotice(
+        remainingToCollect > 0
+          ? 'Teslim edildi · Ücret Veresiyeden düşülüp Kasaya işlendi'
+          : 'Cihaz teslim edildi olarak işaretlendi'
+      );
+    },
+    [
+      activeOwnerId,
+      clearDeletedTombstone,
+      isCloudVerified,
+      recordDeletedTombstone,
+      showNotice,
+      updateState,
+    ]
   );
 
   const updateRepairStatus = useCallback(
@@ -467,6 +1055,10 @@ export function useShopData(boundEmail: string | null) {
       options?: { recordBalanceToCash?: boolean; paymentMethod?: PaymentMethod }
     ) => {
       if (ticket.status === 'Teslim Edildi') return;
+      if (nextStatus === 'Teslim Edildi') {
+        await deliverRepair(ticket, options?.paymentMethod ?? 'Nakit');
+        return;
+      }
       const now = new Date().toISOString();
       updateState((prev) => ({
         ...prev,
@@ -477,13 +1069,13 @@ export function useShopData(boundEmail: string | null) {
       if (isCloudVerified) {
         await updateRepairStatusInFirestore(ticket.id, nextStatus);
       }
-      if (nextStatus === 'Teslim Edildi' && options?.recordBalanceToCash) {
+      if (options?.recordBalanceToCash) {
         const remaining = getRepairRemainingBalance(ticket);
         if (remaining > 0) {
           await addCashEntry({
             type: 'Gelir',
             category: 'Teknik Servis',
-            description: `${ticket.customerName} — ${ticket.deviceModel} servis teslimi`,
+            description: buildRepairCashDescription(ticket.customerName, ticket.issue),
             amount: remaining,
             paymentMethod: options.paymentMethod ?? 'Nakit',
           });
@@ -491,24 +1083,42 @@ export function useShopData(boundEmail: string | null) {
       }
       showNotice(`Servis durumu "${nextStatus}" olarak güncellendi`);
     },
-    [addCashEntry, isCloudVerified, showNotice, updateState]
+    [addCashEntry, deliverRepair, isCloudVerified, showNotice, updateState]
   );
 
   const deleteRepair = useCallback(
     async (id: string) => {
+      const now = new Date().toISOString();
+      const target = dataRef.current.repairs.find((r) => r.id === id);
+      const autoCreditId = getRepairAutoCreditId(id);
+      const linkedCredit = dataRef.current.credits.find((c) => c.id === autoCreditId);
+      const shouldDeleteAutoCredit =
+        target?.status !== 'Teslim Edildi' && linkedCredit && linkedCredit.paidAmount === 0;
+
       if (accountScope) {
         setRepairPhotos(removeRepairPhotos(accountScope, id));
       }
+      recordDeletedTombstone(id, now);
+      if (shouldDeleteAutoCredit) {
+        recordDeletedTombstone(autoCreditId, now);
+      }
+
       updateState((prev) => ({
         ...prev,
         repairs: prev.repairs.filter((r) => r.id !== id),
+        credits: shouldDeleteAutoCredit
+          ? prev.credits.filter((c) => c.id !== autoCreditId)
+          : prev.credits,
       }));
       if (isCloudVerified) {
         await deleteDocFromFirestore('repairs', id);
+        if (shouldDeleteAutoCredit) {
+          await deleteDocFromFirestore('credits', autoCreditId);
+        }
       }
       showNotice('Servis kaydı silindi');
     },
-    [accountScope, isCloudVerified, showNotice, updateState]
+    [accountScope, isCloudVerified, recordDeletedTombstone, showNotice, updateState]
   );
 
   // --- Aksesuar ---
@@ -606,6 +1216,7 @@ export function useShopData(boundEmail: string | null) {
       if (accountScope) {
         setAccessoryPhotos(removeAccessoryPhoto(accountScope, id));
       }
+      recordDeletedTombstone(id);
       updateState((prev) => ({
         ...prev,
         accessories: prev.accessories.filter((a) => a.id !== id),
@@ -615,7 +1226,7 @@ export function useShopData(boundEmail: string | null) {
       }
       showNotice('Aksesuar silindi');
     },
-    [accountScope, isCloudVerified, showNotice, updateState]
+    [accountScope, isCloudVerified, recordDeletedTombstone, showNotice, updateState]
   );
 
   // --- Cihazlar ---
@@ -688,6 +1299,7 @@ export function useShopData(boundEmail: string | null) {
 
   const deleteDevice = useCallback(
     async (id: string) => {
+      recordDeletedTombstone(id);
       updateState((prev) => ({
         ...prev,
         devices: prev.devices.filter((d) => d.id !== id),
@@ -697,10 +1309,10 @@ export function useShopData(boundEmail: string | null) {
       }
       showNotice('Cihaz silindi');
     },
-    [isCloudVerified, showNotice, updateState]
+    [isCloudVerified, recordDeletedTombstone, showNotice, updateState]
   );
 
-  // --- Ortak Cihaz Havuzu ---
+  // --- Legacy Shared Device Pool Helpers ---
   const addSharedDevice = useCallback(
     async (input: {
       dealerName: string;
@@ -731,7 +1343,7 @@ export function useShopData(boundEmail: string | null) {
       if (isCloudVerified) {
         await createSharedDeviceInFirestore(item);
       }
-      showNotice('Ortak Cihaz Havuzuna eklendi');
+      showNotice('Kayıt eklendi');
       return item;
     },
     [activeOwnerId, isCloudVerified, showNotice, updateState]
@@ -764,13 +1376,14 @@ export function useShopData(boundEmail: string | null) {
       if (isCloudVerified) {
         await updateSharedDeviceStatusInFirestore(item.id, nextStatus);
       }
-      showNotice(`Havuz kaydı "${nextStatus}" oldu`);
+      showNotice(`Kayıt "${nextStatus}" oldu`);
     },
     [isCloudVerified, showNotice, updateState]
   );
 
   const deleteSharedDevice = useCallback(
     async (id: string) => {
+      recordDeletedTombstone(id);
       updateState((prev) => ({
         ...prev,
         sharedDevices: prev.sharedDevices.filter((s) => s.id !== id),
@@ -778,9 +1391,9 @@ export function useShopData(boundEmail: string | null) {
       if (isCloudVerified) {
         await deleteDocFromFirestore('shared_devices', id);
       }
-      showNotice('Havuz ilanı silindi');
+      showNotice('Kayıt silindi');
     },
-    [isCloudVerified, showNotice, updateState]
+    [isCloudVerified, recordDeletedTombstone, showNotice, updateState]
   );
 
   // --- Veresiye ---
@@ -861,6 +1474,7 @@ export function useShopData(boundEmail: string | null) {
 
   const deleteCredit = useCallback(
     async (id: string) => {
+      recordDeletedTombstone(id);
       updateState((prev) => ({
         ...prev,
         credits: prev.credits.filter((c) => c.id !== id),
@@ -870,13 +1484,16 @@ export function useShopData(boundEmail: string | null) {
       }
       showNotice('Veresiye kaydı silindi');
     },
-    [isCloudVerified, showNotice, updateState]
+    [isCloudVerified, recordDeletedTombstone, showNotice, updateState]
   );
+
+  const isLiveSynced = isCloudVerified || isServerVaultSynced;
 
   return {
     user,
     authReady,
     isCloudVerified,
+    isLiveSynced,
     syncStatus: syncEval.status,
     boundEmail: syncEval.boundEmail,
     mismatchedGoogleEmail: syncEval.status === 'email-mismatch' ? syncEval.googleEmail : null,
@@ -893,6 +1510,8 @@ export function useShopData(boundEmail: string | null) {
     exportAccountBackup,
     importAccountBackup,
     addRepair,
+    updateRepair,
+    deliverRepair,
     updateRepairStatus,
     deleteRepair,
     addAccessory,

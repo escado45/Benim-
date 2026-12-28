@@ -533,3 +533,56 @@ export async function checkDealerSession(
     token,
   });
 }
+
+// --- Per-Gmail Lossless Server Vault Sync (works on both Web & Android APK) ---
+export interface GmailVaultSyncResponse {
+  ok: boolean;
+  email: string;
+  data: import('../types/shop').ShopDataState;
+  deletedIds: Record<string, string>;
+  updatedAt: string;
+}
+
+export async function fetchGmailVault(token: string): Promise<GmailVaultSyncResponse | null> {
+  if (!token || useStandaloneBackend) return null;
+  try {
+    const targetUrl = buildGatewayEndpoint('/api/dealer-network/vault');
+    const res = await fetch(targetUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Device-Id': getOrCreateDeviceId(),
+      },
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) return null;
+    return (await res.json()) as GmailVaultSyncResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function syncGmailVault(
+  token: string,
+  data: import('../types/shop').ShopDataState,
+  deletedIds: Record<string, string>
+): Promise<GmailVaultSyncResponse | null> {
+  if (!token || useStandaloneBackend) return null;
+  try {
+    const targetUrl = buildGatewayEndpoint('/api/dealer-network/vault');
+    const res = await fetch(targetUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Device-Id': getOrCreateDeviceId(),
+      },
+      body: JSON.stringify({ data, deletedIds }),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) return null;
+    return (await res.json()) as GmailVaultSyncResponse;
+  } catch {
+    return null;
+  }
+}

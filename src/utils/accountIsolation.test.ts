@@ -97,3 +97,68 @@ test('buildOfflineToCloudMergePlan preserves local-only records and stamps authe
   assert.equal(plan.merged.cashEntries.length, 2);
   assert.equal(plan.merged.cashEntries[0].id, 'csh_offline_2');
 });
+
+test('buildOfflineToCloudMergePlan resolves edits by updatedAt and respects deletion tombstones losslessly', () => {
+  const remote = createEmptyShopData();
+  remote.repairs = [
+    {
+      id: 'rep_edit_1',
+      ownerId: 'uid_dealer_1',
+      customerName: 'Ahmet Eski',
+      phone: '05320000000',
+      deviceModel: 'Teknik Servis',
+      imei: '',
+      issue: 'İlk açıklama',
+      estimatedPrice: 1000,
+      deposit: 0,
+      status: 'İşlemde',
+      notes: '',
+      warrantyMonths: 3,
+      warrantyEndsAt: '2027-03-27T10:00:00.000Z',
+      deliveredAt: '',
+      createdAt: '2026-12-27T10:00:00.000Z',
+      updatedAt: '2026-12-27T10:00:00.000Z',
+    },
+    {
+      id: 'rep_del_2',
+      ownerId: 'uid_dealer_1',
+      customerName: 'Silinecek Müşteri',
+      phone: '',
+      deviceModel: 'Teknik Servis',
+      imei: '',
+      issue: '',
+      estimatedPrice: 500,
+      deposit: 0,
+      status: 'İşlemde',
+      notes: '',
+      warrantyMonths: 0,
+      warrantyEndsAt: '',
+      deliveredAt: '',
+      createdAt: '2026-12-27T09:00:00.000Z',
+      updatedAt: '2026-12-27T09:00:00.000Z',
+    },
+  ];
+
+  const local = createEmptyShopData();
+  local.repairs = [
+    {
+      ...remote.repairs[0],
+      customerName: 'Ahmet Güncel',
+      estimatedPrice: 1450,
+      updatedAt: '2026-12-27T11:30:00.000Z',
+    },
+  ];
+
+  const localDeleted = {
+    rep_del_2: '2026-12-27T12:00:00.000Z',
+  };
+
+  const plan = buildOfflineToCloudMergePlan(remote, local, 'uid_dealer_1', {}, localDeleted);
+  assert.equal(plan.merged.repairs.length, 1);
+  assert.equal(plan.merged.repairs[0].customerName, 'Ahmet Güncel');
+  assert.equal(plan.merged.repairs[0].estimatedPrice, 1450);
+  assert.equal(plan.pendingUpdates.repairs.length, 1);
+  assert.deepEqual(plan.pendingDeletes.repairs, ['rep_del_2']);
+  assert.equal(plan.mergedDeletedIds.rep_del_2, '2026-12-27T12:00:00.000Z');
+});
+

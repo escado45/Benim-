@@ -6,11 +6,15 @@ import {
   computeAccessorySummary,
   computeCashSummary,
   computeCreditSummary,
+  computeRepairGroupCounts,
   computeRepairSummary,
   findAccessoryByQrCode,
   formatTRY,
   getNextRepairStatus,
+  getRepairAutoCashId,
+  getRepairAutoCreditId,
   getWarrantyStatus,
+  matchesRepairGroup,
   validateAccessoryInput,
   validateCashEntryInput,
   validateCreditInput,
@@ -101,17 +105,31 @@ test('computeCreditSummary sums remaining receivables accurately', () => {
   assert.equal(summary.totalReceivable, 2000 + 1400);
 });
 
-test('blueprint-synchronized validators reject invalid payloads and accept valid payloads', () => {
+test('blueprint-synchronized validators allow optional repair fields while enforcing bounds', () => {
+  // All optional repair fields empty should be valid (Bilgilerin girilmesi zorunlu olmasın)
+  assert.equal(validateRepairInput({}).valid, true);
   assert.equal(
     validateRepairInput({
-      customerName: 'A',
-      phone: '05321112233',
-      deviceModel: 'Galaxy S24',
-      imei: '',
-      issue: 'Ekran kırık',
+      customerName: '',
+      phone: '',
+      issue: '',
+      estimatedPrice: 0,
+      warrantyMonths: 0,
+    }).valid,
+    true
+  );
+
+  // Excessive length or negative price should still be rejected
+  assert.equal(
+    validateRepairInput({
+      customerName: 'A'.repeat(101),
       estimatedPrice: 1000,
-      deposit: 0,
-      notes: '',
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateRepairInput({
+      estimatedPrice: -100,
     }).valid,
     false
   );
@@ -228,7 +246,7 @@ test('calculateWarrantyEndDate handles standard months and month-end clamping cl
   );
 });
 
-test('getWarrantyStatus distinguishes active green warranties from expired red warranties', () => {
+test('getWarrantyStatus handles active, expired, and Garantisiz (0) warranties plus auto-group filters', () => {
   const refNow = new Date('2026-12-27T12:00:00.000Z');
   const active = getWarrantyStatus(
     {
@@ -239,6 +257,8 @@ test('getWarrantyStatus distinguishes active green warranties from expired red w
     refNow
   );
   assert.equal(active.isActive, true);
+  assert.equal(active.isExpired, false);
+  assert.equal(active.isNoWarranty, false);
   assert.equal(active.warrantyMonths, 6);
   assert.ok(active.remainingDays > 170);
 
@@ -251,29 +271,51 @@ test('getWarrantyStatus distinguishes active green warranties from expired red w
     refNow
   );
   assert.equal(expired.isActive, false);
+  assert.equal(expired.isExpired, true);
+  assert.equal(expired.isNoWarranty, false);
   assert.equal(expired.remainingDays, 0);
   assert.equal(expired.warrantyMonths, 1);
 
-  // Validate warrantyMonths enum (only 1, 3, 6, 9 allowed)
-  assert.equal(
-    validateRepairInput({
-      customerName: 'Burak Şen',
-      phone: '0533 444 55 66',
-      issue: 'Ekran değişimi',
-      estimatedPrice: 3500,
-      warrantyMonths: 6,
-    }).valid,
-    true
+  const none = getWarrantyStatus(
+    {
+      createdAt: '2026-12-20T12:00:00.000Z',
+      warrantyMonths: 0,
+      warrantyEndsAt: '',
+    },
+    refNow
   );
-  assert.equal(
-    validateRepairInput({
-      customerName: 'Burak Şen',
-      phone: '0533 444 55 66',
-      issue: 'Ekran değişimi',
-      estimatedPrice: 3500,
-      warrantyMonths: 2,
-    }).valid,
-    false
-  );
+  assert.equal(none.isActive, false);
+  assert.equal(none.isExpired, false);
+  assert.equal(none.isNoWarranty, true);
+  assert.equal(none.formattedEndDate, 'Garantisiz');
+  assert.equal(calculateWarrantyEndDate('2026-12-20T12:00:00.000Z', 0), '');
+
+  // Validate warrantyMonths enum (0, 1, 3, 6, 9 allowed)
+  assert.equal(validateRepairInput({ warrantyMonths: 0 }).valid, true);
+  assert.equal(validateRepairInput({ warrantyMonths: 6 }).valid, true);
+  assert.equal(validateRepairInput({ warrantyMonths: 2 }).valid, false);
+
+  // Auto-grouping counts and matching
+  const seed = createInitialShopData();
+  const sample = [
+    { ...seed.repairs[0], id: 'r1', status: 'İşlemde' as const, warrantyMonths: 3 as const, warrantyEndsAt: '2027-03-20T12:00:00.000Z' },
+    { ...seed.repairs[1], id: 'r2', status: 'Teslim Edildi' as const, warrantyMonths: 1 as const, warrantyEndsAt: '2026-10-15T12:00:00.000Z' },
+    { ...seed.repairs[2], id: 'r3', status: 'Teslim Edildi' as const, warrantyMonths: 0 as const, warrantyEndsAt: '' },
+  ];
+  const counts = computeRepairGroupCounts(sample, refNow);
+  assert.equal(counts.all, 3);
+  assert.equal(counts.inProgress, 1);
+  assert.equal(counts.delivered, 2);
+  assert.equal(counts.warrantyActive, 1);
+  assert.equal(counts.warrantyExpired, 1);
+
+  assert.equal(matchesRepairGroup(sample[0], 'in-progress', refNow), true);
+  assert.equal(matchesRepairGroup(sample[0], 'delivered', refNow), false);
+  assert.equal(matchesRepairGroup(sample[1], 'warranty-expired', refNow), true);
+  assert.equal(matchesRepairGroup(sample[2], 'warranty-active', refNow), false);
+  assert.equal(matchesRepairGroup(sample[2], 'warranty-expired', refNow), false);
+  assert.equal(getRepairAutoCreditId('rep_123'), 'crd_rep_123');
+  assert.equal(getRepairAutoCashId('rep_123'), 'csh_rep_123');
 });
+
 

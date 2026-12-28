@@ -35,6 +35,7 @@ interface HomeDashboardProps {
   activeRestriction?: DeviceRestrictionPolicy | null;
   user: User | null;
   isCloudVerified: boolean;
+  isLiveSynced: boolean;
   onGoogleSignIn: () => void;
   onSignOutGoogle: () => void;
   onExportBackup: () => void;
@@ -112,6 +113,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   activeRestriction = null,
   user,
   isCloudVerified,
+  isLiveSynced,
   onGoogleSignIn,
   onSignOutGoogle,
   onExportBackup,
@@ -180,10 +182,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   Verileriniz yalnızca kendi Gmail hesabınıza özel olarak eşitlenir
                 </div>
               </div>
-              {syncStatus === 'synced' || isAndroidApk ? (
+              {isLiveSynced || syncStatus === 'synced' || isAndroidApk ? (
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 whitespace-nowrap">
                   <Cloud className="w-4 h-4 shrink-0" />
-                  {isAndroidApk ? 'Kişisel Gmail Kasa Aktif' : 'Kişisel Gmail Senkron Aktif'}
+                  Anlık Gmail Senkronu Aktif
                 </span>
               ) : (
                 <button
@@ -216,10 +218,10 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               {dealerProfile.email} · @{dealerProfile.username} · Kişisel İzole Alan
             </div>
           </div>
-          {syncStatus === 'synced' || isAndroidApk ? (
+          {isLiveSynced || syncStatus === 'synced' || isAndroidApk ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 whitespace-nowrap">
               <Cloud className="w-4 h-4 shrink-0" />
-              {isAndroidApk ? 'Kişisel Gmail Kasa Aktif' : 'Kişisel Gmail Senkron Aktif'}
+              Anlık Gmail Senkronu Aktif
             </span>
           ) : (
             <button

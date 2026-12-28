@@ -25,7 +25,7 @@ export const REPAIR_STATUS_FLOW: RepairStatus[] = [
   'Teslim Edildi',
 ];
 
-export const WARRANTY_MONTH_OPTIONS: WarrantyMonths[] = [1, 3, 6, 9];
+export const WARRANTY_MONTH_OPTIONS: WarrantyMonths[] = [0, 1, 3, 6, 9];
 
 export const ACCESSORY_CATEGORIES: AccessoryCategory[] = [
   'Kılıf',
@@ -67,6 +67,14 @@ export function generateRecordId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
 
+export function getRepairAutoCreditId(repairId: string): string {
+  return `crd_${repairId}`;
+}
+
+export function getRepairAutoCashId(repairId: string): string {
+  return `csh_${repairId}`;
+}
+
 export function getNextRepairStatus(current: RepairStatus): RepairStatus | null {
   switch (current) {
     case 'Beklemede':
@@ -87,6 +95,9 @@ export function getRepairRemainingBalance(ticket: Pick<RepairTicket, 'estimatedP
 }
 
 export function calculateWarrantyEndDate(startIso: string, months: WarrantyMonths): string {
+  if (months === 0) {
+    return '';
+  }
   const start = new Date(startIso);
   if (Number.isNaN(start.getTime())) {
     const fallback = new Date();
@@ -113,6 +124,8 @@ export function calculateWarrantyEndDate(startIso: string, months: WarrantyMonth
 
 export interface WarrantyStatusInfo {
   isActive: boolean;
+  isExpired: boolean;
+  isNoWarranty: boolean;
   remainingDays: number;
   warrantyMonths: WarrantyMonths;
   endsAtIso: string;
@@ -124,12 +137,25 @@ export function getWarrantyStatus(
   now: Date = new Date()
 ): WarrantyStatusInfo {
   const validMonths: WarrantyMonths =
+    ticket.warrantyMonths === 0 ||
     ticket.warrantyMonths === 1 ||
     ticket.warrantyMonths === 3 ||
     ticket.warrantyMonths === 6 ||
     ticket.warrantyMonths === 9
       ? ticket.warrantyMonths
       : 3;
+
+  if (validMonths === 0) {
+    return {
+      isActive: false,
+      isExpired: false,
+      isNoWarranty: true,
+      remainingDays: 0,
+      warrantyMonths: 0,
+      endsAtIso: '',
+      formattedEndDate: 'Garantisiz',
+    };
+  }
 
   const endsAtIso =
     ticket.warrantyEndsAt && !Number.isNaN(new Date(ticket.warrantyEndsAt).getTime())
@@ -148,10 +174,57 @@ export function getWarrantyStatus(
 
   return {
     isActive,
+    isExpired: !isActive,
+    isNoWarranty: false,
     remainingDays,
     warrantyMonths: validMonths,
     endsAtIso,
     formattedEndDate,
+  };
+}
+
+export type RepairGroupFilter =
+  | 'all'
+  | 'in-progress'
+  | 'delivered'
+  | 'warranty-expired'
+  | 'warranty-active';
+
+export function matchesRepairGroup(
+  ticket: RepairTicket,
+  group: RepairGroupFilter,
+  now: Date = new Date()
+): boolean {
+  if (group === 'all') return true;
+  if (group === 'in-progress') return ticket.status !== 'Teslim Edildi';
+  if (group === 'delivered') return ticket.status === 'Teslim Edildi';
+  const warranty = getWarrantyStatus(ticket, now);
+  if (group === 'warranty-active') return warranty.isActive;
+  if (group === 'warranty-expired') return warranty.isExpired;
+  return true;
+}
+
+export function computeRepairGroupCounts(repairs: RepairTicket[], now: Date = new Date()) {
+  let inProgress = 0;
+  let delivered = 0;
+  let warrantyActive = 0;
+  let warrantyExpired = 0;
+
+  for (const r of repairs) {
+    if (r.status === 'Teslim Edildi') delivered += 1;
+    else inProgress += 1;
+
+    const w = getWarrantyStatus(r, now);
+    if (w.isActive) warrantyActive += 1;
+    else if (w.isExpired) warrantyExpired += 1;
+  }
+
+  return {
+    all: repairs.length,
+    inProgress,
+    delivered,
+    warrantyActive,
+    warrantyExpired,
   };
 }
 
@@ -342,51 +415,52 @@ export interface ValidationResult {
 }
 
 export function validateRepairInput(input: {
-  customerName: string;
-  phone: string;
+  customerName?: string;
+  phone?: string;
   deviceModel?: string;
   imei?: string;
-  issue: string;
-  estimatedPrice: number;
+  issue?: string;
+  estimatedPrice?: number;
   deposit?: number;
   notes?: string;
   warrantyMonths?: number;
 }): ValidationResult {
-  const customerName = input.customerName.trim();
-  const phone = input.phone.trim();
-  const deviceModel = (input.deviceModel ?? 'Teknik Servis').trim();
+  const customerName = (input.customerName ?? '').trim();
+  const phone = (input.phone ?? '').trim();
+  const deviceModel = (input.deviceModel ?? 'Teknik Servis').trim() || 'Teknik Servis';
   const imei = (input.imei ?? '').trim();
-  const issue = input.issue.trim();
+  const issue = (input.issue ?? '').trim();
   const notes = (input.notes ?? '').trim();
-  const deposit = input.deposit ?? input.estimatedPrice;
-  const warrantyMonths = input.warrantyMonths ?? 3;
+  const estimatedPrice = input.estimatedPrice ?? 0;
+  const deposit = input.deposit ?? 0;
+  const warrantyMonths = input.warrantyMonths ?? 0;
 
-  if (customerName.length < 2 || customerName.length > 100) {
-    return { valid: false, error: 'Adı soyadı en az 2, en fazla 100 karakter olmalıdır.' };
+  if (customerName.length > 100) {
+    return { valid: false, error: 'Adı soyadı en fazla 100 karakter olmalıdır.' };
   }
-  if (phone.length < 7 || phone.length > 30) {
-    return { valid: false, error: 'Geçerli bir telefon numarası girin (en az 7 karakter).' };
+  if (phone.length > 30) {
+    return { valid: false, error: 'Telefon numarası en fazla 30 karakter olmalıdır.' };
   }
-  if (deviceModel.length < 2 || deviceModel.length > 100) {
-    return { valid: false, error: 'Cihaz bilgisi en az 2, en fazla 100 karakter olmalıdır.' };
+  if (deviceModel.length > 100) {
+    return { valid: false, error: 'Cihaz bilgisi en fazla 100 karakter olmalıdır.' };
   }
   if (imei.length > 32) {
     return { valid: false, error: 'IMEI / Seri No en fazla 32 karakter olabilir.' };
   }
-  if (issue.length < 2 || issue.length > 300) {
-    return { valid: false, error: 'Yapılan işlem açıklaması en az 2, en fazla 300 karakter olmalıdır.' };
+  if (issue.length > 300) {
+    return { valid: false, error: 'Açıklamalar en fazla 300 karakter olmalıdır.' };
   }
-  if (!Number.isFinite(input.estimatedPrice) || input.estimatedPrice < 0 || input.estimatedPrice > 10_000_000) {
-    return { valid: false, error: 'Alınan ücret 0 veya üzerinde geçerli bir tutar olmalıdır.' };
+  if (!Number.isFinite(estimatedPrice) || estimatedPrice < 0 || estimatedPrice > 10_000_000) {
+    return { valid: false, error: 'İşlem ücreti 0 veya üzerinde geçerli bir tutar olmalıdır.' };
   }
-  if (!Number.isFinite(deposit) || deposit < 0 || deposit > input.estimatedPrice) {
-    return { valid: false, error: 'Kapora tutarı 0 ile toplam ücret arasında olmalıdır.' };
+  if (!Number.isFinite(deposit) || deposit < 0 || deposit > estimatedPrice) {
+    return { valid: false, error: 'Alınan tutar 0 ile işlem ücreti arasında olmalıdır.' };
   }
   if (notes.length > 500) {
     return { valid: false, error: 'Not alanı en fazla 500 karakter olabilir.' };
   }
   if (!WARRANTY_MONTH_OPTIONS.includes(warrantyMonths as WarrantyMonths)) {
-    return { valid: false, error: 'Garanti süresi 1, 3, 6 veya 9 ay olmalıdır.' };
+    return { valid: false, error: 'Garanti süresi Garantisiz, 1, 3, 6 veya 9 ay olmalıdır.' };
   }
   return { valid: true };
 }

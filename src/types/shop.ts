@@ -14,7 +14,7 @@ export type RepairStatus =
   | 'Hazır'
   | 'Teslim Edildi';
 
-export type WarrantyMonths = 1 | 3 | 6 | 9;
+export type WarrantyMonths = 0 | 1 | 3 | 6 | 9;
 
 export interface RepairTicket {
   id: string;
@@ -30,6 +30,7 @@ export interface RepairTicket {
   notes: string;
   warrantyMonths: WarrantyMonths;
   warrantyEndsAt: string;
+  deliveredAt: string;
   createdAt: string;
   updatedAt: string;
 }

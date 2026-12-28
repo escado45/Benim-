@@ -22,7 +22,6 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { GatewayConnectionBar } from '../../GatewayConnectionBar';
 import {
   type AdminDashboardPayload,
   banConnectedDevice,
@@ -1428,17 +1427,10 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       )}
 
       {/* ============================================================
-          TAB 3: GENEL GÜVENLİK, MERKEZ SUNUCU & DENETİM GÜNLÜĞÜ
+          TAB 3: GENEL GÜVENLİK & DENETİM GÜNLÜĞÜ
       ============================================================ */}
       {activeTab === 'security' && (
         <section aria-label="Genel Güvenlik ve Denetim Günlüğü" className="space-y-4">
-          <GatewayConnectionBar
-            onGatewayChanged={() => {
-              onDataChanged();
-              void loadDashboard(token);
-            }}
-          />
-
           <div className="rounded-2xl bg-white border border-red-200 p-4 space-y-3.5">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-red-50 text-red-700 flex items-center justify-center shrink-0">

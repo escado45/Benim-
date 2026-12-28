@@ -12,7 +12,6 @@ import {
   Store,
 } from 'lucide-react';
 import { CaddeGsmLogo } from './CaddeGsmLogo';
-import { GatewayConnectionBar } from './GatewayConnectionBar';
 import {
   DealerApiError,
   loginAdmin,
@@ -50,7 +49,6 @@ interface AppEntryAuthGateProps {
     type: 'wiped' | 'banned' | 'locked' | 'kicked',
     message: string
   ) => Promise<void>;
-  onGatewayChanged: () => void;
 }
 
 type EntryTab = 'admin' | 'dealer';
@@ -66,7 +64,6 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
   onAdminAuthenticated,
   onDealerAuthenticated,
   onSecurityEnforced,
-  onGatewayChanged,
 }) => {
   const isAndroidApk = isAndroidNativeApk();
   const [savedGmails, setSavedGmails] = useState<string[]>(() => loadSavedGmails());
@@ -851,8 +848,6 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
             )}
           </div>
         </main>
-
-        <GatewayConnectionBar onGatewayChanged={onGatewayChanged} compact />
 
         <footer className="text-center text-[11px] font-medium text-slate-400">
           Cadde GSM Turgutlu · Uçtan Uca Korumalı Yetkili Erişim

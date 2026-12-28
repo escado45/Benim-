@@ -23,7 +23,6 @@ import {
   executeClientRemoteWipe,
   fetchNetworkStatus,
   isLocalWipeTombstoneActive,
-  resetGatewayBackendDetection,
 } from './services/dealerNetworkApi';
 import { signOutUser } from './firebase';
 import type {
@@ -80,7 +79,14 @@ function CaddeGsmShell() {
         ? dealerProfile?.email ?? null
         : null;
 
-  const shop = useShopData(activeSyncEmail);
+  const activeSessionToken =
+    sessionRole === 'admin'
+      ? adminToken
+      : sessionRole === 'dealer'
+        ? dealerToken
+        : null;
+
+  const shop = useShopData(activeSyncEmail, activeSessionToken);
 
   const handleSecurityEnforced = useCallback(
     async (type: 'wiped' | 'banned' | 'locked' | 'kicked', message: string) => {
@@ -369,12 +375,6 @@ function CaddeGsmShell() {
           setActiveModule('home');
         }}
         onSecurityEnforced={handleSecurityEnforced}
-        onGatewayChanged={() => {
-          resetGatewayBackendDetection();
-          setIsStatusLoading(true);
-          void loadStatus();
-          void performAutoCheckin();
-        }}
       />
     );
   }
@@ -462,6 +462,7 @@ function CaddeGsmShell() {
             activeRestriction={activeRestriction}
             user={shop.user}
             isCloudVerified={shop.isCloudVerified}
+            isLiveSynced={shop.isLiveSynced}
             onGoogleSignIn={() => void shop.handleGoogleSignIn(shop.boundEmail)}
             onSignOutGoogle={() => void shop.handleSignOut()}
             onExportBackup={shop.exportAccountBackup}
@@ -490,6 +491,8 @@ function CaddeGsmShell() {
             repairs={shop.data.repairs}
             repairPhotos={shop.repairPhotos}
             onAddRepair={guardWrite(shop.addRepair)}
+            onUpdateRepair={guardWrite(shop.updateRepair)}
+            onDeliverRepair={guardWrite(shop.deliverRepair)}
             onDeleteRepair={guardWrite(shop.deleteRepair)}
           />
         )}

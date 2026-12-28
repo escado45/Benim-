@@ -108,50 +108,159 @@ export function createEmptyShopData(): ShopDataState {
 export interface OfflineSyncPlan {
   merged: ShopDataState;
   pendingUpload: ShopDataState;
+  pendingUpdates: ShopDataState;
+  pendingDeletes: {
+    repairs: string[];
+    accessories: string[];
+    devices: string[];
+    sharedDevices: string[];
+    credits: string[];
+    cashEntries: string[];
+  };
+  mergedDeletedIds: Record<string, string>;
 }
 
-function mergeCollectionById<T extends { id: string; ownerId: string; createdAt: string }>(
-  cloudItems: T[],
-  localItems: T[],
-  cloudUid: string
-): { merged: T[]; toUpload: T[] } {
-  const cloudIds = new Set(cloudItems.map((item) => item.id));
-  const toUpload: T[] = [];
+function parseIsoMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
 
-  for (const local of localItems) {
-    if (!cloudIds.has(local.id)) {
-      toUpload.push({
-        ...local,
-        ownerId: cloudUid,
-      });
+export function mergeDeletedTombstones(
+  a?: Record<string, string>,
+  b?: Record<string, string>
+): Record<string, string> {
+  const combined: Record<string, string> = {};
+  const entries = [...Object.entries(a ?? {}), ...Object.entries(b ?? {})];
+  for (const [id, iso] of entries) {
+    if (!id || typeof iso !== 'string') continue;
+    const prev = combined[id];
+    if (!prev || parseIsoMs(iso) > parseIsoMs(prev)) {
+      combined[id] = iso;
+    }
+  }
+  const sorted = Object.entries(combined)
+    .sort((x, y) => parseIsoMs(y[1]) - parseIsoMs(x[1]))
+    .slice(0, 1000);
+  return Object.fromEntries(sorted);
+}
+
+function mergeCollectionLossless<
+  T extends { id: string; ownerId: string; createdAt: string; updatedAt: string },
+>(
+  remoteItems: T[],
+  localItems: T[],
+  targetOwnerId: string,
+  deletedIds: Record<string, string>
+): { merged: T[]; toCreate: T[]; toUpdate: T[]; toDeleteRemote: string[] } {
+  const remoteMap = new Map<string, T>();
+  for (const item of remoteItems) {
+    if (item && typeof item.id === 'string') {
+      remoteMap.set(item.id, item);
     }
   }
 
-  const merged = [...toUpload, ...cloudItems].sort((a, b) =>
-    b.createdAt.localeCompare(a.createdAt)
-  );
-  return { merged, toUpload };
+  const localMap = new Map<string, T>();
+  for (const item of localItems) {
+    if (item && typeof item.id === 'string') {
+      localMap.set(item.id, item);
+    }
+  }
+
+  const allIds = new Set<string>([...remoteMap.keys(), ...localMap.keys()]);
+  const merged: T[] = [];
+  const toCreate: T[] = [];
+  const toUpdate: T[] = [];
+  const toDeleteRemote: string[] = [];
+
+  for (const id of allIds) {
+    const remote = remoteMap.get(id);
+    const local = localMap.get(id);
+    const deletedAt = deletedIds[id];
+    const deletedMs = parseIsoMs(deletedAt);
+
+    const remoteMs = remote ? parseIsoMs(remote.updatedAt || remote.createdAt) : 0;
+    const localMs = local ? parseIsoMs(local.updatedAt || local.createdAt) : 0;
+    const newestItemMs = Math.max(remoteMs, localMs);
+
+    if (deletedMs > 0 && deletedMs >= newestItemMs) {
+      if (remote) {
+        toDeleteRemote.push(id);
+      }
+      continue;
+    }
+
+    if (local && !remote) {
+      const normalized = { ...local, ownerId: targetOwnerId || local.ownerId };
+      toCreate.push(normalized);
+      merged.push(normalized);
+    } else if (remote && !local) {
+      merged.push(remote);
+    } else if (local && remote) {
+      if (localMs > remoteMs) {
+        const normalized = { ...local, ownerId: targetOwnerId || remote.ownerId };
+        toUpdate.push(normalized);
+        merged.push(normalized);
+      } else {
+        merged.push(remote);
+      }
+    }
+  }
+
+  merged.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  return { merged, toCreate, toUpdate, toDeleteRemote };
 }
 
 /**
- * Merges offline records created within the SAME user's isolated vault with
- * their Firestore cloud records so zero data is lost when connecting Gmail.
+ * Lossless bi-directional merge between two copies of the SAME user's isolated vault.
+ * Preserves every new record from both sides, resolves concurrent edits via updatedAt,
+ * and respects explicit deletion tombstones so neither data nor deletions are ever lost.
  */
 export function buildOfflineToCloudMergePlan(
   cloudData: ShopDataState,
   localVault: ShopDataState,
-  cloudUid: string
+  cloudUid: string,
+  cloudDeletedIds: Record<string, string> = {},
+  localDeletedIds: Record<string, string> = {}
 ): OfflineSyncPlan {
-  const repairs = mergeCollectionById(cloudData.repairs, localVault.repairs, cloudUid);
-  const accessories = mergeCollectionById(cloudData.accessories, localVault.accessories, cloudUid);
-  const devices = mergeCollectionById(cloudData.devices, localVault.devices, cloudUid);
-  const sharedDevices = mergeCollectionById(
+  const mergedDeletedIds = mergeDeletedTombstones(cloudDeletedIds, localDeletedIds);
+
+  const repairs = mergeCollectionLossless(
+    cloudData.repairs,
+    localVault.repairs,
+    cloudUid,
+    mergedDeletedIds
+  );
+  const accessories = mergeCollectionLossless(
+    cloudData.accessories,
+    localVault.accessories,
+    cloudUid,
+    mergedDeletedIds
+  );
+  const devices = mergeCollectionLossless(
+    cloudData.devices,
+    localVault.devices,
+    cloudUid,
+    mergedDeletedIds
+  );
+  const sharedDevices = mergeCollectionLossless(
     cloudData.sharedDevices,
     localVault.sharedDevices,
-    cloudUid
+    cloudUid,
+    mergedDeletedIds
   );
-  const credits = mergeCollectionById(cloudData.credits, localVault.credits, cloudUid);
-  const cashEntries = mergeCollectionById(cloudData.cashEntries, localVault.cashEntries, cloudUid);
+  const credits = mergeCollectionLossless(
+    cloudData.credits,
+    localVault.credits,
+    cloudUid,
+    mergedDeletedIds
+  );
+  const cashEntries = mergeCollectionLossless(
+    cloudData.cashEntries,
+    localVault.cashEntries,
+    cloudUid,
+    mergedDeletedIds
+  );
 
   return {
     merged: {
@@ -163,12 +272,29 @@ export function buildOfflineToCloudMergePlan(
       cashEntries: cashEntries.merged,
     },
     pendingUpload: {
-      repairs: repairs.toUpload,
-      accessories: accessories.toUpload,
-      devices: devices.toUpload,
-      sharedDevices: sharedDevices.toUpload,
-      credits: credits.toUpload,
-      cashEntries: cashEntries.toUpload,
+      repairs: repairs.toCreate,
+      accessories: accessories.toCreate,
+      devices: devices.toCreate,
+      sharedDevices: sharedDevices.toCreate,
+      credits: credits.toCreate,
+      cashEntries: cashEntries.toCreate,
     },
+    pendingUpdates: {
+      repairs: repairs.toUpdate,
+      accessories: accessories.toUpdate,
+      devices: devices.toUpdate,
+      sharedDevices: sharedDevices.toUpdate,
+      credits: credits.toUpdate,
+      cashEntries: cashEntries.toUpdate,
+    },
+    pendingDeletes: {
+      repairs: repairs.toDeleteRemote,
+      accessories: accessories.toDeleteRemote,
+      devices: devices.toDeleteRemote,
+      sharedDevices: sharedDevices.toDeleteRemote,
+      credits: credits.toDeleteRemote,
+      cashEntries: cashEntries.toDeleteRemote,
+    },
+    mergedDeletedIds,
   };
 }
