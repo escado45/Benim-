@@ -16,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
@@ -26,7 +27,10 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
+import { AdminPoolPermissionsTab } from './AdminPoolPermissionsTab';
 import { DealerRecordsModal } from './DealerRecordsModal';
+import { subscribePoolProducts } from '../../../services/poolService';
+import type { PoolProduct } from '../../../types/shop';
 import { ACTIVE_FIREBASE_PROJECT_ID, mapFirebaseAuthError } from '../../../firebase';
 import {
   createCentralDealer,
@@ -65,7 +69,7 @@ interface AdminControlViewProps {
   onSessionExpired?: () => void;
 }
 
-type AdminTab = 'dealers' | 'devices' | 'backup-logs';
+type AdminTab = 'dealers' | 'pool-permissions' | 'devices' | 'backup-logs';
 
 function formatDateTime(iso?: string): string {
   if (!iso) return 'Henüz yok';
@@ -98,6 +102,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('dealers');
   const [dealers, setDealers] = useState<CentralDealerProfile[]>([]);
+  const [poolProducts, setPoolProducts] = useState<PoolProduct[]>([]);
   const [devices, setDevices] = useState<CentralDeviceRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<CentralAuditLog[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -165,6 +170,13 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       }
     );
 
+    const unsubPool = subscribePoolProducts(
+      (list) => setPoolProducts(list),
+      () => {
+        // Non-blocking
+      }
+    );
+
     const safetyTimer = window.setTimeout(() => {
       if (!dealersReady) setIsLoading(false);
     }, 3500);
@@ -174,6 +186,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       unsubDealers();
       unsubDevices();
       unsubLogs();
+      unsubPool();
     };
   }, []);
 
@@ -470,6 +483,11 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
         {(
           [
             { id: 'dealers', label: `Bayi Yönetimi (${dealers.length})`, icon: Users },
+            {
+              id: 'pool-permissions',
+              label: `Bayi Ürün Paylaşım Yetkisi (${poolProducts.length})`,
+              icon: Share2,
+            },
             { id: 'devices', label: `Bağlı Cihazlar (${devices.length})`, icon: Smartphone },
             { id: 'backup-logs', label: `Yedekleme & İşlem Geçmişi (${auditLogs.length})`, icon: Database },
           ] as const
@@ -945,7 +963,21 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       )}
 
       {/* =====================================================================
-          TAB 2: CONNECTED DEVICES TRACKING ACROSS ALL PHONES
+          TAB 2: DEALER POOL SHARING PERMISSIONS & ALL POOL PRODUCTS
+      ===================================================================== */}
+      {activeTab === 'pool-permissions' && (
+        <AdminPoolPermissionsTab
+          adminUid={adminUid}
+          adminEmail={adminEmail}
+          dealers={dealers}
+          poolProducts={poolProducts}
+          onNotice={flashNotice}
+          onError={(msg) => setActionError(msg)}
+        />
+      )}
+
+      {/* =====================================================================
+          TAB 3: CONNECTED DEVICES TRACKING ACROSS ALL PHONES
       ===================================================================== */}
       {activeTab === 'devices' && (
         <section aria-label="Sisteme Bağlı Cihazlar" className="space-y-4">

@@ -23,6 +23,7 @@ import {
   persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
+import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
 import { formatFirebaseAuthError } from './utils/firebaseErrorMapper';
 
@@ -49,6 +50,7 @@ function createPersistentFirestore(): Firestore {
 
 export const db = createPersistentFirestore();
 export const auth = getAuth(app);
+export const storage = getStorage(app);
 
 export enum OperationType {
   CREATE = 'create',

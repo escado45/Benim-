@@ -14,6 +14,7 @@ import { KasaView } from './components/modules/KasaView';
 import { TeknikServisView } from './components/modules/TeknikServisView';
 import { VeresiyeView } from './components/modules/VeresiyeView';
 import { AdminControlView } from './components/modules/dealer/AdminControlView';
+import { OrtakCihazHavuzuView } from './components/modules/pool/OrtakCihazHavuzuView';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { useShopData } from './hooks/useShopData';
 import {
@@ -196,6 +197,7 @@ function CaddeGsmShell() {
                 phone: dealer.phone,
                 username: dealer.username,
                 status: 'active',
+                canSharePool: dealer.canSharePool,
                 mustChangePassword: dealer.mustChangePassword,
                 authSource: 'firebase',
               });
@@ -353,6 +355,20 @@ function CaddeGsmShell() {
               devRevoked.reason || 'Bu cihazın erişimi baş yönetici tarafından iptal edildi.'
             );
             return;
+          }
+          if (freshDealer) {
+            setDealerProfile((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    dealerName: freshDealer.dealerName,
+                    city: freshDealer.city,
+                    phone: freshDealer.phone,
+                    username: freshDealer.username,
+                    canSharePool: freshDealer.canSharePool,
+                  }
+                : prev
+            );
           }
           await recordDealerActivity(dealerProfile.uid);
         } catch {
@@ -647,6 +663,24 @@ function CaddeGsmShell() {
             onAddDevice={guardWrite(shop.addDevice)}
             onUpdateStatus={guardWrite(shop.updateDeviceStatus)}
             onDeleteDevice={guardWrite(shop.deleteDevice)}
+          />
+        )}
+
+        {activeModule === 'ortak-havuz' && (
+          <OrtakCihazHavuzuView
+            currentUid={
+              sessionRole === 'admin'
+                ? adminUid || auth.currentUser?.uid || ''
+                : dealerProfile?.uid || auth.currentUser?.uid || ''
+            }
+            isSuperAdmin={sessionRole === 'admin'}
+            isActiveDealer={sessionRole === 'dealer' && dealerProfile?.status === 'active'}
+            canSharePool={sessionRole === 'admin' || Boolean(dealerProfile?.canSharePool)}
+            dealerName={dealerProfile?.dealerName}
+            dealerPhone={dealerProfile?.phone}
+            dealerCity={dealerProfile?.city}
+            dealerId={dealerProfile?.dealerId}
+            isReadOnlyRestricted={isReadOnlyRestricted}
           />
         )}
 

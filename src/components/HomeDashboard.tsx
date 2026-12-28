@@ -8,6 +8,7 @@ import {
   KeyRound,
   LogOut,
   MapPin,
+  Share2,
   ShieldCheck,
   Smartphone,
   Upload,
@@ -83,6 +84,15 @@ const HOME_CARDS: HomeCardConfig[] = [
     iconColor: 'text-[#4338CA]',
     cardBorder: 'border-[#EEF2F6]',
     hoverBorder: 'hover:border-indigo-200',
+  },
+  {
+    key: 'ortak-havuz',
+    label: 'Ortak Cihaz Havuzu',
+    icon: Share2,
+    iconBg: 'bg-[#EFF6FF]',
+    iconColor: 'text-[#1D4ED8]',
+    cardBorder: 'border-[#DBEAFE]',
+    hoverBorder: 'hover:border-blue-300',
   },
   {
     key: 'veresiye',
@@ -169,7 +179,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   )}
                 </div>
                 <div className="text-xs text-blue-200 truncate">
-                  Bayi oluştur &amp; yönet · Şehir filtresi · Bayi kayıtları · Cihaz takibi · Yedekleme &amp; Günlük
+                  Bayi oluştur &amp; yönet · Havuz yetkisi · Bayi kayıtları · Cihaz takibi · Yedekleme
                 </div>
               </div>
             </div>
@@ -260,7 +270,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </section>
       )}
 
-      {/* 5 Core Module Cards (Ortak Bayi Havuzu deliberately hidden) */}
+      {/* 6 Core Module Cards including Ortak Cihaz Havuzu */}
       <section aria-label="Ana Modüller" className="mt-6 sm:mt-8">
         <div className="grid grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
           {HOME_CARDS.map((card) => {

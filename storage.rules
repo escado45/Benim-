@@ -23,11 +23,24 @@ service firebase.storage {
         );
     }
 
+    function isValidPoolImageUpload() {
+      return request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
     // Strictly isolated per-dealer media folder: dealers/{dealerUid}/...
     match /dealers/{dealerUid}/{allPaths=**} {
       allow read: if isSuperAdmin() || (isSignedIn() && request.auth.uid == dealerUid);
       allow write: if isValidMediaUpload() && (isSuperAdmin() || (isSignedIn() && request.auth.uid == dealerUid));
       allow delete: if isSuperAdmin() || (isSignedIn() && request.auth.uid == dealerUid);
+    }
+
+    // Ortak Cihaz Havuzu product photos: pool_products/{ownerUid}/{productId}/{fileName}
+    match /pool_products/{ownerUid}/{productId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isValidPoolImageUpload() && (isSuperAdmin() || (isSignedIn() && request.auth.uid == ownerUid));
+      allow delete: if isSuperAdmin() || (isSignedIn() && request.auth.uid == ownerUid);
     }
 
     // Default Deny everything else

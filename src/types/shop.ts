@@ -3,9 +3,35 @@ export type ModuleKey =
   | 'teknik-servis'
   | 'aksesuar'
   | 'cihazlar'
+  | 'ortak-havuz'
   | 'veresiye'
   | 'kasa'
   | 'admin-panel';
+
+export type PoolProductCondition =
+  | 'Sıfır'
+  | 'İkinci El'
+  | 'Yurt Dışı'
+  | 'Kutusuz / Temiz';
+
+export interface PoolProduct {
+  productId: string;
+  ownerUid: string;
+  ownerName: string;
+  ownerPhone: string;
+  ownerCity: string;
+  ownerDealerId: string;
+  brand: string;
+  model: string;
+  storage: string;
+  color: string;
+  condition: PoolProductCondition;
+  price: number;
+  description: string;
+  images: string[];
+  createdAt: string;
+  updatedAt: string;
+}
 
 export type RepairStatus =
   | 'Beklemede'

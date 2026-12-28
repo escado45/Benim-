@@ -21,6 +21,7 @@ const makeDealer = (overrides: Partial<CentralDealerProfile> = {}): CentralDeale
   role: 'dealer',
   status: 'active',
   statusReason: '',
+  canSharePool: false,
   mustChangePassword: false,
   lastLoginAt: '2026-01-01T10:00:00.000Z',
   lastActiveAt: '2026-01-01T10:05:00.000Z',

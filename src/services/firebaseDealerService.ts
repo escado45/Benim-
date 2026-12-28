@@ -54,6 +54,7 @@ function mapDealerDoc(uid: string, raw: Record<string, unknown>): CentralDealerP
     status:
       raw.status === 'frozen' || raw.status === 'deleted' ? raw.status : 'active',
     statusReason: typeof raw.statusReason === 'string' ? raw.statusReason : '',
+    canSharePool: Boolean(raw.canSharePool),
     mustChangePassword: Boolean(raw.mustChangePassword),
     lastLoginAt: toIso(raw.lastLoginAt),
     lastActiveAt: toIso(raw.lastActiveAt),
@@ -262,6 +263,7 @@ export async function createCentralDealer(
       role: 'dealer',
       status: 'active',
       statusReason: '',
+      canSharePool: false,
       mustChangePassword: true,
       lastLoginAt: '',
       lastActiveAt: '',
@@ -292,6 +294,7 @@ export async function createCentralDealer(
     role: 'dealer',
     status: 'active',
     statusReason: '',
+    canSharePool: false,
     mustChangePassword: true,
     lastLoginAt: '',
     lastActiveAt: '',
@@ -389,6 +392,32 @@ export async function setCentralDealerStatus(
           : status === 'active'
             ? 'Bayi hesabı tekrar aktif hale getirildi.'
             : 'Bayi hesabı pasife alındı.'),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function setCentralDealerPoolPermission(
+  adminUid: string,
+  adminEmail: string,
+  dealer: CentralDealerProfile,
+  canSharePool: boolean
+): Promise<void> {
+  const path = `dealers/${dealer.uid}`;
+  try {
+    await updateDoc(doc(db, 'dealers', dealer.uid), {
+      canSharePool,
+      updatedAt: serverTimestamp(),
+    });
+    await appendCentralAuditLog({
+      actorUid: adminUid,
+      actorEmail: adminEmail,
+      action: canSharePool ? 'POOL_PERMISSION_GRANTED' : 'POOL_PERMISSION_REVOKED',
+      target: `${dealer.dealerName} (${dealer.dealerId})`,
+      details: canSharePool
+        ? 'Bayiye Ortak Cihaz Havuzu ürün paylaşım yetkisi verildi.'
+        : 'Bayinin Ortak Cihaz Havuzu ürün paylaşım yetkisi kaldırıldı.',
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);

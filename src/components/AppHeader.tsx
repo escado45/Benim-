@@ -7,6 +7,7 @@ const MODULE_TITLES: Record<Exclude<ModuleKey, 'home'>, string> = {
   'teknik-servis': 'Teknik Servis',
   aksesuar: 'Aksesuar',
   cihazlar: 'Cihazlar',
+  'ortak-havuz': 'Ortak Cihaz Havuzu',
   veresiye: 'Veresiye',
   kasa: 'Kasa',
   'admin-panel': 'Yönetici Cihaz & Güvenlik Merkezi',

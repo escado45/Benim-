@@ -78,6 +78,9 @@
           "type": "string",
           "maxLength": 200
         },
+        "canSharePool": {
+          "type": "boolean"
+        },
         "mustChangePassword": {
           "type": "boolean"
         },
@@ -687,6 +690,107 @@
         }
       },
       "required": ["ownerId", "dealerName", "title", "description", "price", "approvalStatus", "sold", "createdAt", "updatedAt"]
+    },
+    "PoolProduct": {
+      "title": "PoolProduct",
+      "description": "Ortak Cihaz Havuzu bayi paylaşımlı cihaz ilanı.",
+      "type": "object",
+      "properties": {
+        "productId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "ownerPhone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "ownerCity": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "ownerDealerId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "storage": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "color": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "condition": {
+          "type": "string",
+          "enum": ["Sıfır", "İkinci El", "Yurt Dışı", "Kutusuz / Temiz"]
+        },
+        "price": {
+          "type": "number"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "images": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "maxLength": 1500
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "productId",
+        "ownerUid",
+        "ownerName",
+        "ownerPhone",
+        "ownerCity",
+        "ownerDealerId",
+        "brand",
+        "model",
+        "storage",
+        "color",
+        "condition",
+        "price",
+        "description",
+        "images",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -720,7 +824,11 @@
     },
     "/shared_devices/{sharedDeviceId}": {
       "schema": { "$ref": "#/entities/SharedDevice" },
-      "description": "Ortak cihaz havuzu kayıtları (şu an kapalı)."
+      "description": "Eski ortak cihaz havuzu kayıtları (yönetici arşivi)."
+    },
+    "/pool_products/{productId}": {
+      "schema": { "$ref": "#/entities/PoolProduct" },
+      "description": "Ortak Cihaz Havuzu gerçek zamanlı bayi paylaşımlı cihaz ilanları."
     },
     "/credits/{creditId}": {
       "schema": { "$ref": "#/entities/CreditRecord" },
@@ -732,7 +840,7 @@
     },
     "/dealer_products/{productId}": {
       "schema": { "$ref": "#/entities/DealerProduct" },
-      "description": "Ortak bayi ürünleri (şu an kapalı)."
+      "description": "Eski ortak bayi ürünleri (yönetici arşivi)."
     }
   }
 }

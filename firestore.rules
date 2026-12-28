@@ -43,6 +43,12 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data.status == 'active';
     }
 
+    function isPoolSharingDealer() {
+      return isActiveDealer()
+        && ('canSharePool' in get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data)
+        && get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data.canSharePool == true;
+    }
+
     function isAuthorizedAccount() {
       return isSuperAdmin() || isActiveDealer();
     }
@@ -94,7 +100,7 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'dealerId', 'dealerName', 'city', 'email', 'username', 'phone',
-        'role', 'status', 'statusReason', 'mustChangePassword',
+        'role', 'status', 'statusReason', 'canSharePool', 'mustChangePassword',
         'lastLoginAt', 'lastActiveAt', 'createdBy', 'createdAt', 'updatedAt'
       ])
       && data.dealerId is string && data.dealerId.size() >= 4 && data.dealerId.size() <= 40 && data.dealerId.matches('^[A-Z0-9\\-]+$')
@@ -106,6 +112,7 @@ service cloud.firestore {
       && data.role == 'dealer'
       && data.status in ['active', 'frozen', 'deleted']
       && data.statusReason is string && data.statusReason.size() <= 200
+      && (!('canSharePool' in data) || data.canSharePool is bool)
       && data.mustChangePassword is bool
       && data.lastLoginAt is string && data.lastLoginAt.size() <= 40
       && data.lastActiveAt is string && data.lastActiveAt.size() <= 40
@@ -326,6 +333,48 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidPoolImageUrl(val) {
+      return val is string && val.size() >= 8 && val.size() <= 1500;
+    }
+
+    function isValidPoolImages(images) {
+      return images is list
+        && images.size() <= 4
+        && (images.size() < 1 || isValidPoolImageUrl(images[0]))
+        && (images.size() < 2 || isValidPoolImageUrl(images[1]))
+        && (images.size() < 3 || isValidPoolImageUrl(images[2]))
+        && (images.size() < 4 || isValidPoolImageUrl(images[3]));
+    }
+
+    function isValidPoolProduct(data) {
+      return data.keys().hasAll([
+        'productId', 'ownerUid', 'ownerName', 'ownerPhone', 'ownerCity', 'ownerDealerId',
+        'brand', 'model', 'storage', 'color', 'condition', 'price', 'description',
+        'images', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'productId', 'ownerUid', 'ownerName', 'ownerPhone', 'ownerCity', 'ownerDealerId',
+        'brand', 'model', 'storage', 'color', 'condition', 'price', 'description',
+        'images', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.productId)
+      && isValidId(data.ownerUid)
+      && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 100
+      && data.ownerPhone is string && data.ownerPhone.size() <= 30
+      && data.ownerCity is string && data.ownerCity.size() <= 40
+      && data.ownerDealerId is string && data.ownerDealerId.size() <= 40
+      && data.brand is string && data.brand.size() >= 2 && data.brand.size() <= 60
+      && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
+      && data.storage is string && data.storage.size() >= 1 && data.storage.size() <= 40
+      && data.color is string && data.color.size() >= 1 && data.color.size() <= 40
+      && data.condition in ['Sıfır', 'İkinci El', 'Yurt Dışı', 'Kutusuz / Temiz']
+      && isValidPosNumber(data.price, 10000000)
+      && data.description is string && data.description.size() <= 1000
+      && isValidPoolImages(data.images)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // --- Centralized Governance Collections ---
 
     match /system_admins/{adminUid} {
@@ -374,7 +423,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'dealerName', 'city', 'phone', 'username', 'status', 'statusReason', 'mustChangePassword', 'updatedAt'
+            'dealerName', 'city', 'phone', 'username', 'status', 'statusReason', 'canSharePool', 'mustChangePassword', 'updatedAt'
           ]))
           || (
             isActiveDealer()
@@ -642,6 +691,35 @@ service cloud.firestore {
           'approvalStatus', 'sold', 'title', 'description', 'price', 'contactPhone', 'updatedAt'
         ]);
       allow delete: if isValidId(productId) && isSuperAdmin();
+    }
+
+    // --- Ortak Cihaz Havuzu (Shared Device Pool) ---
+    match /pool_products/{productId} {
+      allow get: if isValidId(productId) && isAuthorizedAccount();
+      allow list: if isAuthorizedAccount();
+      allow create: if isSignedIn()
+        && isValidId(productId)
+        && isValidPoolProduct(incoming())
+        && incoming().productId == productId
+        && incoming().ownerUid == request.auth.uid
+        && (isSuperAdmin() || isPoolSharingDealer())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(productId)
+        && isValidPoolProduct(incoming())
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerUid == request.auth.uid))
+        && incoming().productId == existing().productId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerDealerId == existing().ownerDealerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'ownerName', 'ownerPhone', 'ownerCity', 'brand', 'model',
+          'storage', 'color', 'condition', 'price', 'description', 'images', 'updatedAt'
+        ]);
+      allow delete: if isValidId(productId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerUid == request.auth.uid));
     }
   }
 }

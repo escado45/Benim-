@@ -11,6 +11,7 @@ export interface CentralDealerProfile {
   role: 'dealer';
   status: CentralDealerStatus;
   statusReason: string;
+  canSharePool: boolean;
   mustChangePassword: boolean;
   lastLoginAt: string;
   lastActiveAt: string;

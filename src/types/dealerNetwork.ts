@@ -104,6 +104,7 @@ export interface DealerSessionProfile {
   phone: string;
   username: string;
   status: DealerStatus;
+  canSharePool?: boolean;
   mustChangePassword?: boolean;
   authSource?: 'firebase' | 'express';
 }

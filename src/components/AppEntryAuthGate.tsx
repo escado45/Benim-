@@ -389,6 +389,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
         phone: dealerProfile.phone,
         username: dealerProfile.username,
         status: dealerProfile.status === 'active' ? 'active' : 'locked',
+        canSharePool: dealerProfile.canSharePool,
         mustChangePassword: dealerProfile.mustChangePassword,
         authSource: 'firebase',
       });
