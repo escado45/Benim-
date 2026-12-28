@@ -31,9 +31,11 @@ import {
   checkCentralDeviceRevoked,
   getDealerProfileByUid,
   getOrInitSuperAdminProfile,
+  markDealerAndDeviceOffline,
   markDealerPasswordChanged,
   markSuperAdminPasswordChanged,
   recordDealerActivity,
+  touchCentralDeviceHeartbeat,
 } from './services/firebaseDealerService';
 import { auth, signOutUser } from './firebase';
 import { canDealerAccessSystem } from './utils/dealerDirectory';
@@ -333,8 +335,12 @@ function CaddeGsmShell() {
     const tick = async () => {
       await performAutoCheckin();
 
+      const isBrowserOnline =
+        typeof navigator === 'undefined' || navigator.onLine !== false;
+
       // Centralized Firestore active dealer & device check (works across ALL phones in Turkey!)
-      if (sessionRole === 'dealer' && dealerProfile?.uid && auth.currentUser) {
+      if (sessionRole === 'dealer' && dealerProfile?.uid && auth.currentUser && isBrowserOnline) {
+        const rawDeviceId = getOrCreateDeviceId();
         try {
           const freshDealer = await getDealerProfileByUid(dealerProfile.uid);
           const check = canDealerAccessSystem(freshDealer);
@@ -345,10 +351,7 @@ function CaddeGsmShell() {
             );
             return;
           }
-          const devRevoked = await checkCentralDeviceRevoked(
-            dealerProfile.uid,
-            getOrCreateDeviceId()
-          );
+          const devRevoked = await checkCentralDeviceRevoked(dealerProfile.uid, rawDeviceId);
           if (devRevoked.revoked) {
             await handleSecurityEnforced(
               'banned',
@@ -370,10 +373,15 @@ function CaddeGsmShell() {
                 : prev
             );
           }
-          await recordDealerActivity(dealerProfile.uid);
+          await Promise.all([
+            recordDealerActivity(dealerProfile.uid),
+            touchCentralDeviceHeartbeat(dealerProfile.uid, rawDeviceId),
+          ]);
         } catch {
           // Offline — will re-check when connection returns
         }
+      } else if (sessionRole === 'admin' && adminUid && auth.currentUser && isBrowserOnline) {
+        await touchCentralDeviceHeartbeat(adminUid, getOrCreateDeviceId());
       }
 
       if (sessionRole === 'dealer' && dealerToken) {
@@ -410,9 +418,14 @@ function CaddeGsmShell() {
       }
     };
 
-    const interval = window.setInterval(() => {
+    if (sessionRole === 'dealer' || sessionRole === 'admin') {
       void tick();
-    }, 15_000);
+    }
+
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void tick();
+    }, 25_000);
 
     const onTrigger = () => {
       if (document.visibilityState === 'hidden') return;
@@ -430,6 +443,7 @@ function CaddeGsmShell() {
       document.removeEventListener('visibilitychange', onTrigger);
     };
   }, [
+    adminUid,
     dealerProfile?.uid,
     dealerToken,
     handleSecurityEnforced,
@@ -472,6 +486,10 @@ function CaddeGsmShell() {
   );
 
   const handleLogoutSession = useCallback(() => {
+    const outgoingUid = sessionRole === 'dealer' ? dealerProfile?.uid : adminUid;
+    const wasDealer = sessionRole === 'dealer';
+    const rawDevId = getOrCreateDeviceId();
+
     setSessionRole(null);
     setAdminToken(null);
     setAdminEmail(null);
@@ -482,9 +500,19 @@ function CaddeGsmShell() {
     setShowPasswordModal(false);
     setActiveRestriction(null);
     setActiveModule('home');
-    void signOutUser().catch(() => undefined);
-    void loadStatus();
-  }, [loadStatus]);
+
+    const finalizeSignOut = async () => {
+      if (outgoingUid) {
+        await Promise.race([
+          markDealerAndDeviceOffline(outgoingUid, rawDevId, wasDealer),
+          new Promise((resolve) => window.setTimeout(resolve, 1200)),
+        ]).catch(() => undefined);
+      }
+      await signOutUser().catch(() => undefined);
+      void loadStatus();
+    };
+    void finalizeSignOut();
+  }, [adminUid, dealerProfile?.uid, loadStatus, sessionRole]);
 
   // --- App-Launch Clean Bayi Gate (with invisible 9-tap Super Admin entry) ---
   if (!sessionRole) {

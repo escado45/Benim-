@@ -12,6 +12,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
@@ -23,6 +24,7 @@ import {
 } from '../firebase';
 import { fetchAllFromFirestore } from './shopStore';
 import {
+  deriveSafeUsernameFromEmail,
   generateDealerCode,
   type CentralAuditLog,
   type CentralDealerProfile,
@@ -30,6 +32,7 @@ import {
   type CentralDeviceRecord,
   type CentralDeviceStatus,
   type CreateDealerFormInput,
+  type OrphanedDeletedDealerCandidate,
   type SuperAdminProfile,
 } from '../utils/dealerDirectory';
 import { generateRecordId } from '../utils/shopLogic';
@@ -242,46 +245,70 @@ export async function createCentralDealer(
   adminEmail: string,
   input: CreateDealerFormInput
 ): Promise<CentralDealerProfile> {
-  // Step 1: Create real Firebase Auth account in an isolated secondary app (keeps Admin logged in!)
-  const { uid, email } = await createFirebaseDealerAccount(
+  // Step 1: Create (or recover previously deleted) real Firebase Auth account in isolated secondary app
+  const { uid, email, recoveredExistingAuth } = await createFirebaseDealerAccount(
     input.email,
     input.temporaryPassword
   );
 
-  // Step 2: Write centralized dealer profile to Firestore under dealers/{uid}
-  const dealerId = generateDealerCode(input.city);
+  // Step 2: Write or reactivate centralized dealer profile in Firestore under dealers/{uid}
   const nowIso = new Date().toISOString();
   const path = `dealers/${uid}`;
+  const docRef = doc(db, 'dealers', uid);
+  let dealerId = generateDealerCode(input.city);
+
   try {
-    await setDoc(doc(db, 'dealers', uid), {
-      dealerId,
-      dealerName: input.dealerName.trim().slice(0, 100),
-      city: input.city.trim().slice(0, 40),
-      email,
-      username: input.username.trim().toLowerCase().slice(0, 40),
-      phone: input.phone.trim().slice(0, 30),
-      role: 'dealer',
-      status: 'active',
-      statusReason: '',
-      canSharePool: true,
-      poolShareBlocked: false,
-      mustChangePassword: true,
-      lastLoginAt: '',
-      lastActiveAt: '',
-      createdBy: adminUid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const existingSnap = await getDoc(docRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      dealerId =
+        typeof existingData.dealerId === 'string' && existingData.dealerId
+          ? existingData.dealerId
+          : dealerId;
+      await updateDoc(docRef, {
+        dealerName: input.dealerName.trim().slice(0, 100),
+        city: input.city.trim().slice(0, 40),
+        username: input.username.trim().toLowerCase().slice(0, 40),
+        phone: input.phone.trim().slice(0, 30),
+        status: 'active',
+        statusReason: '',
+        canSharePool: true,
+        poolShareBlocked: false,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(docRef, {
+        dealerId,
+        dealerName: input.dealerName.trim().slice(0, 100),
+        city: input.city.trim().slice(0, 40),
+        email,
+        username: input.username.trim().toLowerCase().slice(0, 40),
+        phone: input.phone.trim().slice(0, 30),
+        role: 'dealer',
+        status: 'active',
+        statusReason: '',
+        canSharePool: true,
+        poolShareBlocked: false,
+        mustChangePassword: !recoveredExistingAuth,
+        lastLoginAt: '',
+        lastActiveAt: '',
+        createdBy: adminUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 
   await appendCentralAuditLog({
     actorUid: adminUid,
     actorEmail: adminEmail,
-    action: 'DEALER_CREATED',
+    action: recoveredExistingAuth ? 'DEALER_RESTORED' : 'DEALER_CREATED',
     target: `${input.dealerName} (${dealerId})`,
-    details: `${input.city} · ${email} için gerçek Firebase bayi hesabı oluşturuldu.`,
+    details: recoveredExistingAuth
+      ? `${input.city} · ${email} daha önce silinmiş Firebase hesabı yeniden aktif edildi.`
+      : `${input.city} · ${email} için gerçek Firebase bayi hesabı oluşturuldu.`,
   });
 
   return {
@@ -296,7 +323,7 @@ export async function createCentralDealer(
     status: 'active',
     statusReason: '',
     canSharePool: true,
-    mustChangePassword: true,
+    mustChangePassword: !recoveredExistingAuth,
     lastLoginAt: '',
     lastActiveAt: '',
     createdBy: adminUid,
@@ -426,23 +453,148 @@ export async function setCentralDealerPoolPermission(
   }
 }
 
+/**
+ * Soft-deletes / expels a dealer: immediately revokes all login, Firestore, and shared-pool
+ * access while moving the dealer to the "Silinmiş Bayiler" archive tab so Super Admin can
+ * reactivate them anytime without hitting Firebase Auth `email-already-in-use`.
+ */
 export async function deleteCentralDealer(
   adminUid: string,
   adminEmail: string,
-  dealer: CentralDealerProfile
+  dealer: CentralDealerProfile,
+  reason = ''
 ): Promise<void> {
   const path = `dealers/${dealer.uid}`;
+  const cleanReason =
+    reason.trim().slice(0, 200) ||
+    'Bayi hesabı baş yönetici tarafından silindi / sistemden çıkarıldı.';
   try {
-    await deleteDoc(doc(db, 'dealers', dealer.uid));
+    await updateDoc(doc(db, 'dealers', dealer.uid), {
+      status: 'deleted',
+      statusReason: cleanReason,
+      canSharePool: false,
+      poolShareBlocked: true,
+      updatedAt: serverTimestamp(),
+    });
     await appendCentralAuditLog({
       actorUid: adminUid,
       actorEmail: adminEmail,
       action: 'DEALER_DELETED',
       target: `${dealer.dealerName} (${dealer.dealerId})`,
-      details: `${dealer.email} bayi kaydı silindi ve tüm veri erişimi sonlandırıldı.`,
+      details: `${dealer.email} silinmiş bayiler sekmesine taşındı ve tüm erişimi kapatıldı.`,
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Reactivates a soft-deleted dealer from the "Silinmiş Bayiler" tab and optionally
+ * restores any revoked devices tied to that dealer so they can log in immediately.
+ */
+export async function restoreCentralDealer(
+  adminUid: string,
+  adminEmail: string,
+  dealer: CentralDealerProfile,
+  revokedDeviceIds: string[] = []
+): Promise<void> {
+  const path = `dealers/${dealer.uid}`;
+  try {
+    await updateDoc(doc(db, 'dealers', dealer.uid), {
+      status: 'active',
+      statusReason: '',
+      canSharePool: true,
+      poolShareBlocked: false,
+      updatedAt: serverTimestamp(),
+    });
+    if (revokedDeviceIds.length > 0) {
+      await Promise.all(
+        revokedDeviceIds.map((deviceId) =>
+          updateDoc(doc(db, 'registered_devices', deviceId), {
+            status: 'active',
+            statusReason: '',
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined)
+        )
+      );
+    }
+    await appendCentralAuditLog({
+      actorUid: adminUid,
+      actorEmail: adminEmail,
+      action: 'DEALER_RESTORED',
+      target: `${dealer.dealerName} (${dealer.dealerId})`,
+      details: `${dealer.email} silinmiş bayilerden çıkarılarak tekrar aktif edildi.`,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Recreates the Firestore `dealers/{uid}` document for a dealer that was hard-deleted
+ * before soft-delete existed, using the preserved UID/email from `registered_devices`.
+ */
+export async function recreateDeletedDealerProfile(
+  adminUid: string,
+  adminEmail: string,
+  candidate: OrphanedDeletedDealerCandidate,
+  revokedDeviceIds: string[] = []
+): Promise<void> {
+  const path = `dealers/${candidate.uid}`;
+  const cleanDealerId = /^[A-Z0-9-]+$/.test(candidate.dealerId) && candidate.dealerId.length >= 4
+    ? candidate.dealerId.slice(0, 40)
+    : generateDealerCode(candidate.city || 'İstanbul');
+  const cleanName =
+    candidate.dealerName.trim().length >= 2
+      ? candidate.dealerName.trim().slice(0, 100)
+      : 'Geri Yüklenen Bayi';
+  const cleanCity =
+    candidate.city.trim().length >= 2 ? candidate.city.trim().slice(0, 40) : 'İstanbul';
+  const cleanEmail = candidate.email.trim().toLowerCase().slice(0, 120);
+  const cleanUsername = deriveSafeUsernameFromEmail(cleanEmail, cleanName);
+
+  try {
+    await setDoc(doc(db, 'dealers', candidate.uid), {
+      dealerId: cleanDealerId,
+      dealerName: cleanName,
+      city: cleanCity,
+      email: cleanEmail,
+      username: cleanUsername,
+      phone: '',
+      role: 'dealer',
+      status: 'active',
+      statusReason: '',
+      canSharePool: true,
+      poolShareBlocked: false,
+      mustChangePassword: false,
+      lastLoginAt: '',
+      lastActiveAt: candidate.lastActiveAt || '',
+      createdBy: adminUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (revokedDeviceIds.length > 0) {
+      await Promise.all(
+        revokedDeviceIds.map((deviceId) =>
+          updateDoc(doc(db, 'registered_devices', deviceId), {
+            status: 'active',
+            statusReason: '',
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined)
+        )
+      );
+    }
+
+    await appendCentralAuditLog({
+      actorUid: adminUid,
+      actorEmail: adminEmail,
+      action: 'DEALER_RESTORED',
+      target: `${cleanName} (${cleanDealerId})`,
+      details: `${cleanEmail} önceki cihaz kayıtlarından kurtarılarak yeniden aktif edildi.`,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
@@ -641,6 +793,51 @@ export async function setCentralDeviceStatus(
   }
 }
 
+export async function touchCentralDeviceHeartbeat(
+  uid: string,
+  rawDeviceId: string
+): Promise<void> {
+  if (!uid || !rawDeviceId) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const docId = buildCentralDeviceDocId(uid, rawDeviceId);
+  try {
+    await updateDoc(doc(db, 'registered_devices', docId), {
+      lastActiveAt: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal: device record may have been permanently deleted by Super Admin
+  }
+}
+
+export async function markDealerAndDeviceOffline(
+  uid: string,
+  rawDeviceId: string,
+  isDealer: boolean
+): Promise<void> {
+  if (!uid) return;
+  const offlineIso = new Date(Date.now() - 180_000).toISOString();
+  const ops: Promise<unknown>[] = [];
+  if (isDealer) {
+    ops.push(
+      updateDoc(doc(db, 'dealers', uid), {
+        lastActiveAt: offlineIso,
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined)
+    );
+  }
+  if (rawDeviceId) {
+    const docId = buildCentralDeviceDocId(uid, rawDeviceId);
+    ops.push(
+      updateDoc(doc(db, 'registered_devices', docId), {
+        lastActiveAt: offlineIso,
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined)
+    );
+  }
+  await Promise.all(ops);
+}
+
 export async function deleteCentralDevice(
   adminUid: string,
   adminEmail: string,
@@ -654,8 +851,38 @@ export async function deleteCentralDevice(
       actorEmail: adminEmail,
       action: 'DEVICE_DELETED',
       target: `${device.deviceModel} (${device.identityCode})`,
-      details: 'Cihaz kaydı merkezi listeden silindi.',
+      details: `${device.dealerName} cihaz kaydı merkezi listeden komple silindi.`,
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteCentralDevicesBulk(
+  adminUid: string,
+  adminEmail: string,
+  devices: readonly CentralDeviceRecord[]
+): Promise<number> {
+  if (devices.length === 0) return 0;
+  const path = 'registered_devices';
+  try {
+    const chunkSize = 400;
+    for (let i = 0; i < devices.length; i += chunkSize) {
+      const slice = devices.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const dev of slice) {
+        batch.delete(doc(db, 'registered_devices', dev.deviceId));
+      }
+      await batch.commit();
+    }
+    await appendCentralAuditLog({
+      actorUid: adminUid,
+      actorEmail: adminEmail,
+      action: 'DEVICES_BULK_DELETED',
+      target: `${devices.length} Bağlı Cihaz`,
+      details: `Baş yönetici tarafından ${devices.length} adet bağlı cihaz kaydı komple silindi.`,
+    });
+    return devices.length;
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

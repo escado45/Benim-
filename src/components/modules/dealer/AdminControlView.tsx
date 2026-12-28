@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  Ban,
   CheckCircle2,
   Cloud,
   Database,
@@ -12,30 +11,42 @@ import {
   KeyRound,
   LogOut,
   MapPin,
-  Monitor,
   Plus,
   RefreshCw,
   Search,
   Share2,
   ShieldAlert,
   ShieldCheck,
-  ShieldOff,
   Smartphone,
   Snowflake,
   Trash2,
   Unlock,
   Upload,
+  UserX,
   Users,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
+import { AdminConnectedDevicesTab } from './AdminConnectedDevicesTab';
+import { AdminDeletedDealersTab } from './AdminDeletedDealersTab';
 import { AdminPoolPermissionsTab } from './AdminPoolPermissionsTab';
 import { DealerRecordsModal } from './DealerRecordsModal';
+import { getOrCreateDeviceId } from '../../../services/dealerNetworkApi';
 import { subscribePoolProducts } from '../../../services/poolService';
 import type { PoolProduct } from '../../../types/shop';
-import { ACTIVE_FIREBASE_PROJECT_ID, mapFirebaseAuthError } from '../../../firebase';
 import {
+  ACTIVE_FIREBASE_PROJECT_ID,
+  mapFirebaseAuthError,
+  sendDealerPasswordReset,
+} from '../../../firebase';
+import {
+  buildCentralDeviceDocId,
   createCentralDealer,
   deleteCentralDealer,
   deleteCentralDevice,
+  deleteCentralDevicesBulk,
+  recreateDeletedDealerProfile,
+  restoreCentralDealer,
   sendCentralDealerPasswordReset,
   setCentralDealerStatus,
   setCentralDeviceStatus,
@@ -46,12 +57,17 @@ import {
 } from '../../../services/firebaseDealerService';
 import {
   TURKEY_CITIES,
+  extractOrphanedDeletedDealers,
   filterCentralDealers,
+  getDealerPresence,
   validateCreateDealerInput,
   type CentralAuditLog,
   type CentralDealerProfile,
   type CentralDealerStatus,
   type CentralDeviceRecord,
+  type CreateDealerFormInput,
+  type DealerPresenceInfo,
+  type OrphanedDeletedDealerCandidate,
 } from '../../../utils/dealerDirectory';
 import type { NetworkStatusSummary } from '../../../types/dealerNetwork';
 
@@ -69,7 +85,7 @@ interface AdminControlViewProps {
   onSessionExpired?: () => void;
 }
 
-type AdminTab = 'dealers' | 'pool-permissions' | 'devices' | 'backup-logs';
+type AdminTab = 'dealers' | 'deleted-dealers' | 'pool-permissions' | 'devices' | 'backup-logs';
 
 function formatDateTime(iso?: string): string {
   if (!iso) return 'Henüz yok';
@@ -82,12 +98,6 @@ function formatDateTime(iso?: string): string {
     hour: '2-digit',
     minute: '2-digit',
   });
-}
-
-function getPlatformLabel(platform: CentralDeviceRecord['platform']): string {
-  if (platform === 'android-apk') return 'Android APK';
-  if (platform === 'web-mobile') return 'Mobil Web';
-  return 'Masaüstü Web';
 }
 
 export const AdminControlView: React.FC<AdminControlViewProps> = ({
@@ -114,6 +124,10 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
   const [dealerSearch, setDealerSearch] = useState('');
   const [cityFilter, setCityFilter] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState<'all' | CentralDealerStatus>('all');
+  const [presenceFilter, setPresenceFilter] = useState<'all' | 'online' | 'offline'>('all');
+
+  // Local 10s presence ticker (0 Firestore reads — keeps online/offline badges live)
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Add Dealer form
   const [showAddDealer, setShowAddDealer] = useState(false);
@@ -135,11 +149,12 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
   const [confirmDeleteDealerUid, setConfirmDeleteDealerUid] = useState<string | null>(null);
   const [inspectDealer, setInspectDealer] = useState<CentralDealerProfile | null>(null);
 
-  // Device filter
-  const [deviceSearch, setDeviceSearch] = useState('');
-  const [confirmDeleteDeviceId, setConfirmDeleteDeviceId] = useState<string | null>(null);
-
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     setIsLoading(true);
@@ -197,17 +212,61 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     window.setTimeout(() => setActionNotice(null), 4500);
   };
 
+  const activeAndFrozenDealers = useMemo(
+    () => dealers.filter((d) => d.status !== 'deleted'),
+    [dealers]
+  );
+
+  const deletedDealers = useMemo(
+    () => dealers.filter((d) => d.status === 'deleted'),
+    [dealers]
+  );
+
+  const orphanedDeletedDealers = useMemo(
+    () => extractOrphanedDeletedDealers(dealers, devices),
+    [dealers, devices]
+  );
+
+  const deletedTotalCount = deletedDealers.length + orphanedDeletedDealers.length;
+
+  const currentDeviceDocId = useMemo(
+    () => buildCentralDeviceDocId(adminUid, getOrCreateDeviceId()),
+    [adminUid]
+  );
+
+  const presenceByDealerUid = useMemo(() => {
+    const map = new Map<string, DealerPresenceInfo>();
+    for (const d of activeAndFrozenDealers) {
+      map.set(d.uid, getDealerPresence(d, devices, nowMs));
+    }
+    return map;
+  }, [activeAndFrozenDealers, devices, nowMs]);
+
+  const onlineDealerUids = useMemo(() => {
+    const set = new Set<string>();
+    for (const [uid, info] of presenceByDealerUid.entries()) {
+      if (info.isOnline) set.add(uid);
+    }
+    return set;
+  }, [presenceByDealerUid]);
+
   const dealerStats = useMemo(() => {
     let active = 0;
     let frozen = 0;
     const cities = new Set<string>();
-    for (const d of dealers) {
+    for (const d of activeAndFrozenDealers) {
       if (d.status === 'active') active += 1;
       if (d.status === 'frozen') frozen += 1;
       if (d.city) cities.add(d.city);
     }
-    return { total: dealers.length, active, frozen, cityCount: cities.size };
-  }, [dealers]);
+    return {
+      total: activeAndFrozenDealers.length,
+      online: onlineDealerUids.size,
+      active,
+      frozen,
+      cityCount: cities.size,
+    };
+  }, [activeAndFrozenDealers, onlineDealerUids]);
 
   const pendingPoolCount = useMemo(
     () => poolProducts.filter((p) => p.approvalStatus === 'pending').length,
@@ -219,24 +278,13 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       filterCentralDealers(dealers, {
         city: cityFilter,
         status: statusFilter,
+        presence: presenceFilter,
+        onlineUids: onlineDealerUids,
         search: dealerSearch,
+        excludeDeleted: true,
       }),
-    [cityFilter, dealerSearch, dealers, statusFilter]
+    [cityFilter, dealerSearch, dealers, onlineDealerUids, presenceFilter, statusFilter]
   );
-
-  const filteredDevices = useMemo(() => {
-    const q = deviceSearch.trim().toLowerCase();
-    if (!q) return devices;
-    return devices.filter(
-      (d) =>
-        d.deviceModel.toLowerCase().includes(q) ||
-        d.dealerName.toLowerCase().includes(q) ||
-        d.dealerId.toLowerCase().includes(q) ||
-        d.email.toLowerCase().includes(q) ||
-        d.identityCode.toLowerCase().includes(q) ||
-        d.city.toLowerCase().includes(q)
-    );
-  }, [deviceSearch, devices]);
 
   const handleCreateDealer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -256,6 +304,34 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
 
     setIsBusy(true);
     try {
+      // If this email already exists in Silinmiş Bayiler, reactivate seamlessly instead of failing
+      const existingDeleted = deletedDealers.find(
+        (d) => d.email.trim().toLowerCase() === check.normalized.email
+      );
+      if (existingDeleted) {
+        const revokedIds = devices
+          .filter((dev) => dev.dealerUid === existingDeleted.uid && dev.status === 'revoked')
+          .map((dev) => dev.deviceId);
+        await restoreCentralDealer(adminUid, adminEmail, existingDeleted, revokedIds);
+        await updateCentralDealer(adminUid, adminEmail, existingDeleted.uid, {
+          dealerName: check.normalized.dealerName,
+          city: check.normalized.city,
+          phone: check.normalized.phone,
+          username: check.normalized.username,
+        });
+        setNewDealerName('');
+        setNewDealerEmail('');
+        setNewDealerUsername('');
+        setNewDealerPhone('');
+        setNewDealerTempPass('');
+        setShowAddDealer(false);
+        onDataChanged();
+        flashNotice(
+          `${check.normalized.dealerName} (${existingDeleted.dealerId}) Silinmiş Bayiler listesinden çıkarılarak tekrar aktif edildi.`
+        );
+        return;
+      }
+
       const created = await createCentralDealer(adminUid, adminEmail, check.normalized);
       setNewDealerName('');
       setNewDealerEmail('');
@@ -347,9 +423,78 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     try {
       await deleteCentralDealer(adminUid, adminEmail, dealer);
       setConfirmDeleteDealerUid(null);
-      flashNotice(`${dealer.dealerName} (${dealer.dealerId}) merkezi bayi listesinden silindi.`);
+      flashNotice(
+        `${dealer.dealerName} (${dealer.dealerId}) Silinmiş Bayiler sekmesine taşındı ve erişimi kapatıldı. İstediğiniz zaman tekrar aktif edebilirsiniz.`
+      );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Bayi silinemedi.');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleRestoreDealer = async (dealer: CentralDealerProfile) => {
+    setIsBusy(true);
+    try {
+      const revokedIds = devices
+        .filter((dev) => dev.dealerUid === dealer.uid && dev.status === 'revoked')
+        .map((dev) => dev.deviceId);
+      await restoreCentralDealer(adminUid, adminEmail, dealer, revokedIds);
+      onDataChanged();
+      flashNotice(
+        `${dealer.dealerName} (${dealer.dealerId}) tekrar aktif edildi. Bayi eski hesabıyla giriş yapabilir.`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Bayi tekrar aktif edilemedi.');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleRestoreOrphanedDealer = async (candidate: OrphanedDeletedDealerCandidate) => {
+    setIsBusy(true);
+    try {
+      const revokedIds = devices
+        .filter((dev) => dev.dealerUid === candidate.uid && dev.status === 'revoked')
+        .map((dev) => dev.deviceId);
+      await recreateDeletedDealerProfile(adminUid, adminEmail, candidate, revokedIds);
+      onDataChanged();
+      flashNotice(
+        `${candidate.dealerName} (${candidate.email}) kurtarılarak tekrar aktif edildi.`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Silinmiş bayi geri yüklenemedi.');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleRecoverDealerByEmail = async (input: CreateDealerFormInput) => {
+    setIsBusy(true);
+    try {
+      const created = await createCentralDealer(adminUid, adminEmail, input);
+      onDataChanged();
+      flashNotice(
+        `${created.dealerName} (${created.dealerId}) hesabı yeniden bağlandı ve aktif edildi.`
+      );
+    } catch (err) {
+      const msg = mapFirebaseAuthError(err);
+      setActionError(msg);
+      throw new Error(msg);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleSendPasswordResetByEmail = async (email: string, label?: string) => {
+    setIsBusy(true);
+    try {
+      await sendDealerPasswordReset(email);
+      flashNotice(
+        `${label ? `${label} (${email})` : email} adresine Firebase şifre sıfırlama bağlantısı gönderildi.`
+      );
+    } catch (err) {
+      setActionError(mapFirebaseAuthError(err));
     } finally {
       setIsBusy(false);
     }
@@ -384,10 +529,22 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     setIsBusy(true);
     try {
       await deleteCentralDevice(adminUid, adminEmail, device);
-      setConfirmDeleteDeviceId(null);
-      flashNotice(`${device.identityCode} cihaz kaydı listeden kaldırıldı.`);
+      flashNotice(`${device.deviceModel} (${device.identityCode}) cihaz kaydı komple silindi.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Cihaz kaydı silinemedi.');
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleBulkDeleteDevices = async (targetDevices: CentralDeviceRecord[]) => {
+    if (targetDevices.length === 0) return;
+    setIsBusy(true);
+    try {
+      const deletedCount = await deleteCentralDevicesBulk(adminUid, adminEmail, targetDevices);
+      flashNotice(`${deletedCount} adet bağlı cihaz kaydı merkezi listeden komple silindi.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Bağlı cihazlar toplu olarak silinemedi.');
     } finally {
       setIsBusy(false);
     }
@@ -429,7 +586,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               Cadde GSM · Baş Yönetici Kontrol Paneli
             </h1>
             <p className="text-xs text-blue-200 truncate">
-              {adminEmail} · {dealerStats.active} Aktif Bayi · {dealerStats.cityCount} Şehir · {devices.length} Cihaz
+              {adminEmail} · {dealerStats.online} Çevrimiçi · {dealerStats.active} Aktif Bayi · {dealerStats.cityCount} Şehir · {devices.length} Cihaz
             </p>
           </div>
         </div>
@@ -488,7 +645,12 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       >
         {(
           [
-            { id: 'dealers', label: `Bayi Yönetimi (${dealers.length})`, icon: Users },
+            { id: 'dealers', label: `Bayi Yönetimi (${activeAndFrozenDealers.length})`, icon: Users },
+            {
+              id: 'deleted-dealers',
+              label: `Silinmiş Bayiler (${deletedTotalCount})`,
+              icon: UserX,
+            },
             {
               id: 'pool-permissions',
               label:
@@ -529,15 +691,24 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       {activeTab === 'dealers' && (
         <section aria-label="Merkezi Bayi Yönetimi" className="space-y-4">
           {/* KPI Summary */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <div className="rounded-2xl bg-white border border-slate-200/90 p-3.5">
               <div className="text-[11px] font-semibold text-slate-500">Toplam Bayi</div>
               <div className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums">
                 {dealerStats.total}
               </div>
             </div>
+            <div className="rounded-2xl bg-white border border-emerald-300/90 p-3.5">
+              <div className="text-[11px] font-semibold text-emerald-700 inline-flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
+                İnternete Bağlı
+              </div>
+              <div className="mt-1 text-2xl font-extrabold text-emerald-700 tabular-nums">
+                {dealerStats.online}
+              </div>
+            </div>
             <div className="rounded-2xl bg-white border border-emerald-200/90 p-3.5">
-              <div className="text-[11px] font-semibold text-emerald-700">Aktif Bayi</div>
+              <div className="text-[11px] font-semibold text-emerald-700">Aktif Hesap</div>
               <div className="mt-1 text-2xl font-extrabold text-emerald-700 tabular-nums">
                 {dealerStats.active}
               </div>
@@ -548,7 +719,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                 {dealerStats.frozen}
               </div>
             </div>
-            <div className="rounded-2xl bg-white border border-blue-200/90 p-3.5">
+            <div className="rounded-2xl bg-white border border-blue-200/90 p-3.5 col-span-2 sm:col-span-1">
               <div className="text-[11px] font-semibold text-blue-700">Aktif Şehir</div>
               <div className="mt-1 text-2xl font-extrabold text-blue-700 tabular-nums">
                 {dealerStats.cityCount}
@@ -556,9 +727,9 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
             </div>
           </div>
 
-          {/* Search + City Filter + Add Dealer Button */}
-          <div className="rounded-2xl bg-white border border-slate-200/90 p-3.5 flex flex-col sm:flex-row gap-2.5">
-            <div className="relative flex-1">
+          {/* Search + City Filter + Presence Filter + Add Dealer Button */}
+          <div className="rounded-2xl bg-white border border-slate-200/90 p-3.5 flex flex-col sm:flex-row flex-wrap gap-2.5">
+            <div className="relative flex-1 min-w-[200px]">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
@@ -582,6 +753,21 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                   {c}
                 </option>
               ))}
+            </select>
+
+            <select
+              value={presenceFilter}
+              onChange={(e) =>
+                setPresenceFilter(e.target.value as 'all' | 'online' | 'offline')
+              }
+              aria-label="İnternet bağlantı durumuna göre filtrele"
+              className="min-h-[42px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+            >
+              <option value="all">Tüm Bağlantılar</option>
+              <option value="online">İnternete Bağlı ({dealerStats.online})</option>
+              <option value="offline">
+                Çevrimdışı ({Math.max(0, dealerStats.total - dealerStats.online)})
+              </option>
             </select>
 
             <select
@@ -757,17 +943,32 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               {filteredDealers.map((dealer) => {
                 const isFrozen = dealer.status === 'frozen';
                 const isEditing = editingDealerUid === dealer.uid;
+                const presence =
+                  presenceByDealerUid.get(dealer.uid) ??
+                  getDealerPresence(dealer, devices, nowMs);
 
                 return (
                   <article
                     key={dealer.uid}
                     className={`rounded-2xl bg-white border p-4 space-y-3 ${
-                      isFrozen ? 'border-amber-300 bg-amber-50/20' : 'border-slate-200/90'
+                      isFrozen
+                        ? 'border-amber-300 bg-amber-50/20'
+                        : presence.isOnline
+                          ? 'border-emerald-200/90'
+                          : 'border-slate-200/90'
                     }`}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2.5">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            title={presence.label}
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                              presence.isOnline
+                                ? 'bg-emerald-500 ring-4 ring-emerald-500/20'
+                                : 'bg-slate-300'
+                            }`}
+                          />
                           <h3 className="text-sm font-extrabold text-slate-900">
                             {dealer.dealerName}
                           </h3>
@@ -792,19 +993,50 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                         </div>
                       </div>
 
-                      <span
-                        className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg ${
-                          dealer.status === 'active'
-                            ? 'bg-emerald-700 text-white'
-                            : 'bg-amber-600 text-white'
-                        }`}
-                      >
-                        {dealer.status === 'active' ? 'Aktif Bayi' : 'Donduruldu'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg inline-flex items-center gap-1.5 ${
+                            presence.isOnline
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                              : 'bg-slate-100 text-slate-600 border border-slate-200'
+                          }`}
+                        >
+                          {presence.isOnline ? (
+                            <>
+                              <Wifi className="w-3.5 h-3.5 text-emerald-600" />
+                              İnternete Bağlı
+                            </>
+                          ) : (
+                            <>
+                              <WifiOff className="w-3.5 h-3.5 text-slate-400" />
+                              Çevrimdışı
+                            </>
+                          )}
+                        </span>
+                        <span
+                          className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg ${
+                            dealer.status === 'active'
+                              ? 'bg-emerald-700 text-white'
+                              : 'bg-amber-600 text-white'
+                          }`}
+                        >
+                          {dealer.status === 'active' ? 'Aktif Bayi' : 'Donduruldu'}
+                        </span>
+                      </div>
                     </div>
 
-                    {/* Login & Activity Telemetry */}
-                    <dl className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 rounded-xl bg-slate-50 border border-slate-200/70 p-2.5 text-[11px]">
+                    {/* Login & Live Internet Activity Telemetry */}
+                    <dl className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-xl bg-slate-50 border border-slate-200/70 p-2.5 text-[11px]">
+                      <div>
+                        <dt className="font-bold text-slate-400 uppercase">İnternet Durumu</dt>
+                        <dd
+                          className={`font-bold mt-0.5 ${
+                            presence.isOnline ? 'text-emerald-700' : 'text-slate-600'
+                          }`}
+                        >
+                          {presence.label} · {presence.relativeTime}
+                        </dd>
+                      </div>
                       <div>
                         <dt className="font-bold text-slate-400 uppercase">Son Giriş</dt>
                         <dd className="font-mono font-semibold text-slate-700 mt-0.5">
@@ -814,7 +1046,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                       <div>
                         <dt className="font-bold text-slate-400 uppercase">Son Aktiflik</dt>
                         <dd className="font-mono font-semibold text-slate-700 mt-0.5">
-                          {formatDateTime(dealer.lastActiveAt)}
+                          {formatDateTime(presence.lastSeenAt || dealer.lastActiveAt)}
                         </dd>
                       </div>
                       <div>
@@ -972,13 +1204,28 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       )}
 
       {/* =====================================================================
+          TAB 1.5: DELETED / EXPELLED DEALERS ARCHIVE & ONE-TAP REACTIVATION
+      ===================================================================== */}
+      {activeTab === 'deleted-dealers' && (
+        <AdminDeletedDealersTab
+          deletedDealers={deletedDealers}
+          orphanedDealers={orphanedDeletedDealers}
+          isBusy={isBusy}
+          onRestoreDealer={handleRestoreDealer}
+          onRestoreOrphaned={handleRestoreOrphanedDealer}
+          onRecoverByEmail={handleRecoverDealerByEmail}
+          onSendPasswordResetEmail={handleSendPasswordResetByEmail}
+        />
+      )}
+
+      {/* =====================================================================
           TAB 2: DEALER POOL SHARING PERMISSIONS & ALL POOL PRODUCTS
       ===================================================================== */}
       {activeTab === 'pool-permissions' && (
         <AdminPoolPermissionsTab
           adminUid={adminUid}
           adminEmail={adminEmail}
-          dealers={dealers}
+          dealers={activeAndFrozenDealers}
           poolProducts={poolProducts}
           onNotice={flashNotice}
           onError={(msg) => setActionError(msg)}
@@ -986,150 +1233,18 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       )}
 
       {/* =====================================================================
-          TAB 3: CONNECTED DEVICES TRACKING ACROSS ALL PHONES
+          TAB 3: CONNECTED DEVICES TRACKING & COMPLETE / BULK DELETE
       ===================================================================== */}
       {activeTab === 'devices' && (
-        <section aria-label="Sisteme Bağlı Cihazlar" className="space-y-4">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={deviceSearch}
-              onChange={(e) => setDeviceSearch(e.target.value)}
-              placeholder="Cihaz modeli, bayi adı, bayi kodu, şehir veya e-posta ara..."
-              aria-label="Bağlı cihazlarda ara"
-              className="w-full min-h-[42px] pl-10 pr-3.5 rounded-xl bg-white border border-slate-200 text-xs"
-            />
-          </div>
-
-          {filteredDevices.length === 0 ? (
-            <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center space-y-2">
-              <Smartphone className="w-8 h-8 text-slate-300 mx-auto" />
-              <div className="text-sm font-bold text-slate-700">Kayıtlı cihaz bulunamadı</div>
-              <p className="text-xs text-slate-500">
-                Bayiler herhangi bir telefondan giriş yaptığında cihaz modeli, uygulama sürümü ve bayi bağlantısı burada otomatik listelenir.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {filteredDevices.map((dev) => {
-                const isRevoked = dev.status === 'revoked';
-                return (
-                  <article
-                    key={dev.deviceId}
-                    className={`rounded-2xl bg-white border p-4 space-y-3 ${
-                      isRevoked ? 'border-red-300 bg-red-50/20' : 'border-slate-200/90'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2.5">
-                      <div className="flex items-start gap-3 min-w-0">
-                        <div
-                          className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                            isRevoked
-                              ? 'bg-red-100 text-red-700'
-                              : dev.role === 'admin'
-                                ? 'bg-blue-950 text-emerald-400'
-                                : 'bg-blue-50 text-blue-700'
-                          }`}
-                        >
-                          {dev.platform === 'web-desktop' ? (
-                            <Monitor className="w-5 h-5" />
-                          ) : (
-                            <Smartphone className="w-5 h-5" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="text-sm font-extrabold text-slate-900">
-                              {dev.deviceModel}
-                            </h3>
-                            <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
-                              {dev.identityCode}
-                            </span>
-                            <span className="text-[11px] font-semibold text-blue-700">
-                              {getPlatformLabel(dev.platform)} · v{dev.appVersion}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-xs text-slate-600">
-                            <strong>{dev.dealerName}</strong>
-                            {dev.dealerId ? ` (${dev.dealerId})` : ''} · {dev.city} · {dev.email}
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-slate-400">
-                            {dev.osVersion} · Son aktiflik: {formatDateTime(dev.lastActiveAt)}
-                          </div>
-                        </div>
-                      </div>
-
-                      <span
-                        className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg ${
-                          isRevoked ? 'bg-red-600 text-white' : 'bg-emerald-700 text-white'
-                        }`}
-                      >
-                        {isRevoked ? 'Erişim İptal Edildi' : 'Yetkili Cihaz'}
-                      </span>
-                    </div>
-
-                    {dev.role !== 'admin' && (
-                      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleToggleDeviceStatus(dev)}
-                          className={`min-h-[36px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 ${
-                            isRevoked
-                              ? 'bg-emerald-700 text-white hover:bg-emerald-800'
-                              : 'bg-red-50 text-red-700 border border-red-200 hover:bg-red-100'
-                          }`}
-                        >
-                          {isRevoked ? (
-                            <>
-                              <ShieldOff className="w-3.5 h-3.5" />
-                              Erişimi Yeniden Aç
-                            </>
-                          ) : (
-                            <>
-                              <Ban className="w-3.5 h-3.5" />
-                              Cihaz Erişimini İptal Et
-                            </>
-                          )}
-                        </button>
-
-                        {confirmDeleteDeviceId === dev.deviceId ? (
-                          <div className="flex items-center gap-1.5 ml-auto">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleDeleteDevice(dev)}
-                              className="min-h-[34px] px-3 rounded-xl bg-slate-900 text-white text-xs font-bold"
-                            >
-                              Kaydı Sil
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteDeviceId(null)}
-                              className="min-h-[34px] px-2.5 rounded-xl bg-slate-100 text-slate-600 text-xs font-semibold"
-                            >
-                              İptal
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteDeviceId(dev.deviceId)}
-                            aria-label={`${dev.identityCode} cihaz kaydını sil`}
-                            className="min-h-[36px] px-2.5 rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 ml-auto"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
+        <AdminConnectedDevicesTab
+          devices={devices}
+          currentDeviceDocId={currentDeviceDocId}
+          nowMs={nowMs}
+          isBusy={isBusy}
+          onToggleDeviceStatus={handleToggleDeviceStatus}
+          onDeleteDevice={handleDeleteDevice}
+          onBulkDeleteDevices={handleBulkDeleteDevices}
+        />
       )}
 
       {/* =====================================================================

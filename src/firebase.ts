@@ -194,21 +194,48 @@ export async function sendDealerPasswordReset(email: string): Promise<void> {
 export async function createFirebaseDealerAccount(
   email: string,
   temporaryPassword: string
-): Promise<{ uid: string; email: string }> {
+): Promise<{ uid: string; email: string; recoveredExistingAuth: boolean }> {
   const cleanEmail = email.trim().toLowerCase();
   const secondaryAppName = `dealer-provisioner-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
   const secondaryAuth = getAuth(secondaryApp);
   try {
-    const credential = await createUserWithEmailAndPassword(
-      secondaryAuth,
-      cleanEmail,
-      temporaryPassword
-    );
-    return {
-      uid: credential.user.uid,
-      email: (credential.user.email ?? cleanEmail).trim().toLowerCase(),
-    };
+    try {
+      const credential = await createUserWithEmailAndPassword(
+        secondaryAuth,
+        cleanEmail,
+        temporaryPassword
+      );
+      return {
+        uid: credential.user.uid,
+        email: (credential.user.email ?? cleanEmail).trim().toLowerCase(),
+        recoveredExistingAuth: false,
+      };
+    } catch (createErr) {
+      const code =
+        typeof createErr === 'object' && createErr !== null && 'code' in createErr
+          ? String((createErr as { code?: unknown }).code ?? '')
+          : '';
+      if (code === 'auth/email-already-in-use') {
+        try {
+          const existingCred = await signInWithEmailAndPassword(
+            secondaryAuth,
+            cleanEmail,
+            temporaryPassword
+          );
+          return {
+            uid: existingCred.user.uid,
+            email: (existingCred.user.email ?? cleanEmail).trim().toLowerCase(),
+            recoveredExistingAuth: true,
+          };
+        } catch {
+          throw new Error(
+            'Bu e-posta adresi Firebase üzerinde daha önce oluşturulmuş. "Silinmiş Bayiler" sekmesinden Tekrar Aktif Et ile geri alabilir veya bayinin önceki şifresini girerek hesabı yeniden bağlayabilirsiniz.'
+          );
+        }
+      }
+      throw createErr;
+    }
   } finally {
     try {
       await signOut(secondaryAuth);

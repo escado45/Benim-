@@ -62,6 +62,16 @@ export interface CentralAuditLog {
   createdAt: string;
 }
 
+export interface OrphanedDeletedDealerCandidate {
+  uid: string;
+  dealerId: string;
+  dealerName: string;
+  city: string;
+  email: string;
+  lastActiveAt: string;
+  deviceModel: string;
+}
+
 export const TURKEY_CITIES: readonly string[] = [
   'Adana',
   'Adıyaman',
@@ -321,31 +331,222 @@ export function validatePasswordChangeInput(
   return { ok: true };
 }
 
+export const DEALER_ONLINE_THRESHOLD_MS = 65_000;
+
+export interface DealerPresenceInfo {
+  isOnline: boolean;
+  lastSeenAt: string;
+  label: string;
+  relativeTime: string;
+  onlineDeviceCount: number;
+  totalDeviceCount: number;
+}
+
+export function isTimestampOnline(
+  iso: string | undefined | null,
+  nowMs = Date.now(),
+  thresholdMs = DEALER_ONLINE_THRESHOLD_MS
+): boolean {
+  if (!iso) return false;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return false;
+  const diff = nowMs - ts;
+  return diff >= -15_000 && diff <= thresholdMs;
+}
+
+export function formatRelativeActivityTr(
+  iso: string | undefined | null,
+  nowMs = Date.now()
+): string {
+  if (!iso) return 'Henüz bağlantı yok';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'Henüz bağlantı yok';
+  const diffMs = Math.max(0, nowMs - ts);
+  const seconds = Math.floor(diffMs / 1000);
+  if (seconds < 45) return 'Az önce aktif';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} dk önce`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} saat önce`;
+  const days = Math.floor(hours / 24);
+  return `${days} gün önce`;
+}
+
+export function getDealerPresence(
+  dealer: CentralDealerProfile,
+  devices: readonly CentralDeviceRecord[],
+  nowMs = Date.now()
+): DealerPresenceInfo {
+  const dealerDevices = devices.filter(
+    (d) => d.role === 'dealer' && d.dealerUid === dealer.uid
+  );
+  let latestSeenAt = dealer.lastActiveAt || '';
+  let latestMs = Number.isFinite(Date.parse(latestSeenAt)) ? Date.parse(latestSeenAt) : -1;
+  let onlineDeviceCount = 0;
+
+  for (const dev of dealerDevices) {
+    if (dev.status === 'revoked') continue;
+    const devMs = Date.parse(dev.lastActiveAt || '');
+    if (Number.isFinite(devMs) && devMs > latestMs) {
+      latestMs = devMs;
+      latestSeenAt = dev.lastActiveAt;
+    }
+    if (isTimestampOnline(dev.lastActiveAt, nowMs)) {
+      onlineDeviceCount += 1;
+    }
+  }
+
+  const isOnline =
+    dealer.status === 'active' &&
+    (onlineDeviceCount > 0 || isTimestampOnline(latestSeenAt, nowMs));
+
+  return {
+    isOnline,
+    lastSeenAt: latestSeenAt,
+    label: isOnline ? 'İnternete Bağlı' : 'Çevrimdışı',
+    relativeTime: formatRelativeActivityTr(latestSeenAt, nowMs),
+    onlineDeviceCount,
+    totalDeviceCount: dealerDevices.length,
+  };
+}
+
+export type CentralDeviceFilterMode =
+  | 'all'
+  | 'online'
+  | 'offline'
+  | 'admin'
+  | 'dealer'
+  | 'revoked';
+
+function normalizeSearchTr(text: string): string {
+  return text
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+export function filterCentralDevices(
+  devices: readonly CentralDeviceRecord[],
+  options: {
+    search?: string;
+    mode?: CentralDeviceFilterMode;
+    nowMs?: number;
+  }
+): CentralDeviceRecord[] {
+  const q = normalizeSearchTr((options.search ?? '').trim());
+  const mode = options.mode ?? 'all';
+  const nowMs = options.nowMs ?? Date.now();
+
+  return devices.filter((d) => {
+    const online = d.status !== 'revoked' && isTimestampOnline(d.lastActiveAt, nowMs);
+    if (mode === 'online' && !online) return false;
+    if (mode === 'offline' && online) return false;
+    if (mode === 'admin' && d.role !== 'admin') return false;
+    if (mode === 'dealer' && d.role !== 'dealer') return false;
+    if (mode === 'revoked' && d.status !== 'revoked') return false;
+    if (!q) return true;
+    return (
+      normalizeSearchTr(d.deviceModel).includes(q) ||
+      normalizeSearchTr(d.dealerName).includes(q) ||
+      normalizeSearchTr(d.dealerId).includes(q) ||
+      normalizeSearchTr(d.email).includes(q) ||
+      normalizeSearchTr(d.identityCode).includes(q) ||
+      normalizeSearchTr(d.city).includes(q)
+    );
+  });
+}
+
 export function filterCentralDealers(
   dealers: CentralDealerProfile[],
   filters: {
     city?: string;
     status?: 'all' | CentralDealerStatus;
+    presence?: 'all' | 'online' | 'offline';
+    onlineUids?: ReadonlySet<string>;
     search?: string;
+    excludeDeleted?: boolean;
   }
 ): CentralDealerProfile[] {
   const city = (filters.city ?? '').trim();
   const status = filters.status ?? 'all';
-  const q = (filters.search ?? '').trim().toLowerCase();
+  const presence = filters.presence ?? 'all';
+  const onlineUids = filters.onlineUids;
+  const q = normalizeSearchTr((filters.search ?? '').trim());
 
   return dealers.filter((dealer) => {
+    if (filters.excludeDeleted && dealer.status === 'deleted') return false;
     if (status !== 'all' && dealer.status !== status) return false;
+    if (presence === 'online' && onlineUids && !onlineUids.has(dealer.uid)) return false;
+    if (presence === 'offline' && onlineUids && onlineUids.has(dealer.uid)) return false;
     if (city && city !== 'ALL' && dealer.city !== city) return false;
     if (!q) return true;
     return (
-      dealer.dealerName.toLowerCase().includes(q) ||
-      dealer.dealerId.toLowerCase().includes(q) ||
-      dealer.email.toLowerCase().includes(q) ||
-      dealer.username.toLowerCase().includes(q) ||
-      dealer.city.toLowerCase().includes(q) ||
-      dealer.phone.toLowerCase().includes(q)
+      normalizeSearchTr(dealer.dealerName).includes(q) ||
+      normalizeSearchTr(dealer.dealerId).includes(q) ||
+      normalizeSearchTr(dealer.email).includes(q) ||
+      normalizeSearchTr(dealer.username).includes(q) ||
+      normalizeSearchTr(dealer.city).includes(q) ||
+      normalizeSearchTr(dealer.phone).includes(q)
     );
   });
+}
+
+export function deriveSafeUsernameFromEmail(email: string, fallbackName = ''): string {
+  const raw = (email.split('@')[0] || fallbackName || 'bayi')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 36);
+  if (raw.length >= 2) return raw;
+  return `bayi_${raw || 'hesap'}`;
+}
+
+/**
+ * Finds previously hard-deleted dealers whose Firestore `dealers/{uid}` document
+ * was removed before soft-delete existed, but whose real Firebase Auth UID, email,
+ * dealerId, dealerName, and city are still preserved in `registered_devices`.
+ */
+export function extractOrphanedDeletedDealers(
+  dealers: readonly CentralDealerProfile[],
+  devices: readonly CentralDeviceRecord[]
+): OrphanedDeletedDealerCandidate[] {
+  const existingUids = new Set(dealers.map((d) => d.uid));
+  const byUid = new Map<string, OrphanedDeletedDealerCandidate>();
+
+  for (const dev of devices) {
+    if (dev.role !== 'dealer') continue;
+    const uid = dev.dealerUid.trim();
+    const email = dev.email.trim().toLowerCase();
+    if (!uid || !email || existingUids.has(uid)) continue;
+
+    const prev = byUid.get(uid);
+    if (!prev || dev.lastActiveAt.localeCompare(prev.lastActiveAt) > 0) {
+      byUid.set(uid, {
+        uid,
+        dealerId: dev.dealerId.trim() || generateDealerCode(dev.city || 'İstanbul'),
+        dealerName: dev.dealerName.trim() || email.split('@')[0] || 'Silinmiş Bayi',
+        city: dev.city.trim() || 'İstanbul',
+        email,
+        lastActiveAt: dev.lastActiveAt || dev.updatedAt || dev.createdAt,
+        deviceModel: dev.deviceModel,
+      });
+    }
+  }
+
+  return Array.from(byUid.values()).sort((a, b) =>
+    b.lastActiveAt.localeCompare(a.lastActiveAt)
+  );
 }
 
 export function canDealerAccessSystem(
