@@ -676,7 +676,7 @@ function CaddeGsmShell() {
             adminEmail={adminEmail || auth.currentUser?.email || ''}
             isSuperAdmin={sessionRole === 'admin'}
             isActiveDealer={sessionRole === 'dealer' && dealerProfile?.status === 'active'}
-            canSharePool={sessionRole === 'admin' || Boolean(dealerProfile?.canSharePool)}
+            canSharePool={sessionRole === 'admin' || dealerProfile?.canSharePool !== false}
             dealerName={dealerProfile?.dealerName}
             dealerPhone={dealerProfile?.phone}
             dealerCity={dealerProfile?.city}

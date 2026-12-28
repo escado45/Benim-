@@ -54,7 +54,7 @@ function mapDealerDoc(uid: string, raw: Record<string, unknown>): CentralDealerP
     status:
       raw.status === 'frozen' || raw.status === 'deleted' ? raw.status : 'active',
     statusReason: typeof raw.statusReason === 'string' ? raw.statusReason : '',
-    canSharePool: Boolean(raw.canSharePool),
+    canSharePool: raw.poolShareBlocked === true ? false : true,
     mustChangePassword: Boolean(raw.mustChangePassword),
     lastLoginAt: toIso(raw.lastLoginAt),
     lastActiveAt: toIso(raw.lastActiveAt),
@@ -263,7 +263,8 @@ export async function createCentralDealer(
       role: 'dealer',
       status: 'active',
       statusReason: '',
-      canSharePool: false,
+      canSharePool: true,
+      poolShareBlocked: false,
       mustChangePassword: true,
       lastLoginAt: '',
       lastActiveAt: '',
@@ -294,7 +295,7 @@ export async function createCentralDealer(
     role: 'dealer',
     status: 'active',
     statusReason: '',
-    canSharePool: false,
+    canSharePool: true,
     mustChangePassword: true,
     lastLoginAt: '',
     lastActiveAt: '',
@@ -408,6 +409,7 @@ export async function setCentralDealerPoolPermission(
   try {
     await updateDoc(doc(db, 'dealers', dealer.uid), {
       canSharePool,
+      poolShareBlocked: !canSharePool,
       updatedAt: serverTimestamp(),
     });
     await appendCentralAuditLog({

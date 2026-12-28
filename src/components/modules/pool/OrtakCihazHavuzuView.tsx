@@ -279,10 +279,13 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
             </h2>
             <p className="text-xs text-blue-100 truncate">
               {counts.approved} onaylı aktif ilan
-              {isSuperAdmin && counts.pending > 0 ? ` · ${counts.pending} onay bekliyor` : ''}
-              {!isSuperAdmin && counts.myPending > 0
-                ? ` · ${counts.myPending} ilanınız yönetici onayında`
-                : ''}
+              {isSuperAdmin && counts.pending > 0
+                ? ` · ${counts.pending} onay bekliyor`
+                : !isSuperAdmin && counts.myPending > 0
+                  ? ` · ${counts.myPending} ilanınız yönetici onayında`
+                  : !isSuperAdmin
+                    ? ' · Yeni eklenen ürünler yönetici onayından sonra yayınlanır'
+                    : ''}
             </p>
           </div>
         </div>
@@ -299,7 +302,7 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
         ) : (
           <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 border border-white/15 text-[11px] font-bold text-blue-100">
             <Lock className="w-3.5 h-3.5 shrink-0" />
-            Paylaşım Yetkisi Yönetici Onayına Bağlıdır
+            Paylaşım İzniniz Yönetici Tarafından Kapatıldı
           </span>
         )}
       </section>

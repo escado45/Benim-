@@ -560,7 +560,7 @@ export const AdminPoolPermissionsTab: React.FC<AdminPoolPermissionsTabProps> = (
               Bayi Ürün Paylaşım Yetkisi
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Yeni açılan bayilerde paylaşım izni varsayılan olarak kapalıdır. Yetkili bayiler sınırsız ürün gönderebilir; paylaşımlar onayınızdan sonra yayınlanır.
+              Tüm aktif bayiler onay için ürün ekleyebilir; gönderilen ürünler yönetici onayınızdan sonra havuzda yayınlanır. Dilediğiniz bayinin paylaşım iznini buradan kapatıp açabilirsiniz.
             </p>
           </div>
         </div>

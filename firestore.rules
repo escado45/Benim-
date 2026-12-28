@@ -45,8 +45,10 @@ service cloud.firestore {
 
     function isPoolSharingDealer() {
       return isActiveDealer()
-        && ('canSharePool' in get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data)
-        && get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data.canSharePool == true;
+        && (
+          !('poolShareBlocked' in get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data)
+          || get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data.poolShareBlocked != true
+        );
     }
 
     function isAuthorizedAccount() {
@@ -100,7 +102,7 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'dealerId', 'dealerName', 'city', 'email', 'username', 'phone',
-        'role', 'status', 'statusReason', 'canSharePool', 'mustChangePassword',
+        'role', 'status', 'statusReason', 'canSharePool', 'poolShareBlocked', 'mustChangePassword',
         'lastLoginAt', 'lastActiveAt', 'createdBy', 'createdAt', 'updatedAt'
       ])
       && data.dealerId is string && data.dealerId.size() >= 4 && data.dealerId.size() <= 40 && data.dealerId.matches('^[A-Z0-9\\-]+$')
@@ -113,6 +115,7 @@ service cloud.firestore {
       && data.status in ['active', 'frozen', 'deleted']
       && data.statusReason is string && data.statusReason.size() <= 200
       && (!('canSharePool' in data) || data.canSharePool is bool)
+      && (!('poolShareBlocked' in data) || data.poolShareBlocked is bool)
       && data.mustChangePassword is bool
       && data.lastLoginAt is string && data.lastLoginAt.size() <= 40
       && data.lastActiveAt is string && data.lastActiveAt.size() <= 40
@@ -428,7 +431,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'dealerName', 'city', 'phone', 'username', 'status', 'statusReason', 'canSharePool', 'mustChangePassword', 'updatedAt'
+            'dealerName', 'city', 'phone', 'username', 'status', 'statusReason', 'canSharePool', 'poolShareBlocked', 'mustChangePassword', 'updatedAt'
           ]))
           || (
             isActiveDealer()

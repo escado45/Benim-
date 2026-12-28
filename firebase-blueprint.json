@@ -81,6 +81,9 @@
         "canSharePool": {
           "type": "boolean"
         },
+        "poolShareBlocked": {
+          "type": "boolean"
+        },
         "mustChangePassword": {
           "type": "boolean"
         },
