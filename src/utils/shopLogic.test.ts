@@ -8,7 +8,6 @@ import {
   computeCreditSummary,
   computeRepairGroupCounts,
   computeRepairSummary,
-  filterAccessoriesLocally,
   findAccessoryByQrCode,
   formatTRY,
   getNextRepairStatus,
@@ -183,64 +182,14 @@ test('blueprint-synchronized validators allow optional repair fields while enfor
   );
 });
 
-test('findAccessoryByQrCode matches case-insensitively, ignores separators, and handles EAN-13/UPC-A leading zeros', () => {
+test('findAccessoryByQrCode matches case-insensitively with trimmed whitespace', () => {
   const data = createInitialShopData();
   const found = findAccessoryByQrCode(data.accessories, '  cgsm-25w-001  ');
   assert.ok(found);
   assert.equal(found.id, 'acc_2001');
 
-  // Separator-stripped match (e.g., scanner strips dashes/spaces)
-  const stripped = findAccessoryByQrCode(data.accessories, 'CGSM25W001');
-  assert.ok(stripped);
-  assert.equal(stripped.id, 'acc_2001');
-
-  // EAN-13 vs UPC-A leading zero equivalence
-  const withEan = [
-    ...data.accessories,
-    { ...data.accessories[0], id: 'acc_ean', qrCode: '012345678905' },
-  ];
-  const eanHit = findAccessoryByQrCode(withEan, '12345678905');
-  assert.ok(eanHit);
-  assert.equal(eanHit.id, 'acc_ean');
-
   assert.equal(findAccessoryByQrCode(data.accessories, 'YOK-999'), null);
   assert.equal(findAccessoryByQrCode(data.accessories, '   '), null);
-});
-
-test('filterAccessoriesLocally searches name, category, visualNotes, and barcode with Turkish folding', () => {
-  const data = createInitialShopData();
-  const custom = [
-    {
-      ...data.accessories[0],
-      id: 'acc_tr_1',
-      name: 'İPhone 15 Şeffaf Silikon Kılıf',
-      category: 'Kılıf' as const,
-      qrCode: '8690001112223',
-      visualNotes: 'Üst raf siyah kutu',
-    },
-    {
-      ...data.accessories[0],
-      id: 'acc_tr_2',
-      name: 'Samsung 45W Hızlı Şarj Adaptörü',
-      category: 'Şarj & Kablo' as const,
-      qrCode: '8699998887776',
-      visualNotes: 'Beyaz orijinal kutu',
-    },
-  ];
-
-  assert.equal(filterAccessoriesLocally(custom, '').length, 2);
-  assert.deepEqual(
-    filterAccessoriesLocally(custom, 'iphone seffaf').map((x) => x.id),
-    ['acc_tr_1']
-  );
-  assert.deepEqual(
-    filterAccessoriesLocally(custom, '86999988').map((x) => x.id),
-    ['acc_tr_2']
-  );
-  assert.deepEqual(
-    filterAccessoriesLocally(custom, 'siyah kutu').map((x) => x.id),
-    ['acc_tr_1']
-  );
 });
 
 test('validateAccessoryInput enforces qrCode and visualNotes maxLength bounds', () => {

@@ -42,13 +42,11 @@ import {
   getRepairRemainingBalance,
 } from '../utils/shopLogic';
 import {
-  loadAccessoryPhotoGalleries,
   loadAccessoryPhotos,
   loadRepairPhotos,
-  removeAccessoryPhotoGallery,
+  removeAccessoryPhoto,
   removeRepairPhotos,
   saveAccessoryPhoto,
-  saveAccessoryPhotoGallery,
   saveRepairPhotos,
 } from '../utils/photoStore';
 import { mapGoogleAuthError, rememberGmail } from '../utils/runtimeEnv';
@@ -124,9 +122,6 @@ export function useShopData(
   );
   const [accessoryPhotos, setAccessoryPhotos] = useState<Record<string, string>>(() =>
     accountScope ? loadAccessoryPhotos(accountScope) : {}
-  );
-  const [accessoryPhotoGalleries, setAccessoryPhotoGalleries] = useState<Record<string, string[]>>(
-    () => (accountScope ? loadAccessoryPhotoGalleries(accountScope) : {})
   );
   const [repairPhotos, setRepairPhotos] = useState<Record<string, string[]>>(() =>
     accountScope ? loadRepairPhotos(accountScope) : {}
@@ -317,7 +312,6 @@ export function useShopData(
       deletedIdsRef.current = {};
       setData(empty);
       setAccessoryPhotos({});
-      setAccessoryPhotoGalleries({});
       setRepairPhotos({});
       setLastSyncedAt(null);
       return;
@@ -329,7 +323,6 @@ export function useShopData(
     deletedIdsRef.current = localDeleted;
     setData(localVault);
     setAccessoryPhotos(loadAccessoryPhotos(accountScope));
-    setAccessoryPhotoGalleries(loadAccessoryPhotoGalleries(accountScope));
     setRepairPhotos(loadRepairPhotos(accountScope));
 
     let cancelled = false;
@@ -538,7 +531,6 @@ export function useShopData(
         exportedAt: new Date().toISOString(),
         data,
         accessoryPhotos,
-        accessoryPhotoGalleries,
         repairPhotos,
       };
       const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
@@ -555,15 +547,7 @@ export function useShopData(
     } catch {
       setErrorBanner('Yedek dosyası oluşturulamadı.');
     }
-  }, [
-    accessoryPhotoGalleries,
-    accessoryPhotos,
-    accountScope,
-    data,
-    repairPhotos,
-    showNotice,
-    syncEval.boundEmail,
-  ]);
+  }, [accessoryPhotos, accountScope, data, repairPhotos, showNotice, syncEval.boundEmail]);
 
   const importAccountBackup = useCallback(
     async (file: File) => {
@@ -575,7 +559,6 @@ export function useShopData(
           boundEmail?: string;
           data?: Partial<ShopDataState>;
           accessoryPhotos?: Record<string, string>;
-          accessoryPhotoGalleries?: Record<string, string[]>;
           repairPhotos?: Record<string, string[]>;
         };
         if (!parsed || typeof parsed !== 'object' || !parsed.data) {
@@ -619,16 +602,8 @@ export function useShopData(
               saveAccessoryPhoto(accountScope, id, photo);
             }
           }
+          setAccessoryPhotos(loadAccessoryPhotos(accountScope));
         }
-        if (parsed.accessoryPhotoGalleries && typeof parsed.accessoryPhotoGalleries === 'object') {
-          for (const [id, photos] of Object.entries(parsed.accessoryPhotoGalleries)) {
-            if (Array.isArray(photos) && photos.length > 0) {
-              saveAccessoryPhotoGallery(accountScope, id, photos);
-            }
-          }
-        }
-        setAccessoryPhotos(loadAccessoryPhotos(accountScope));
-        setAccessoryPhotoGalleries(loadAccessoryPhotoGalleries(accountScope));
 
         if (parsed.repairPhotos && typeof parsed.repairPhotos === 'object') {
           for (const [id, photos] of Object.entries(parsed.repairPhotos)) {
@@ -1181,7 +1156,6 @@ export function useShopData(
       qrCode?: string;
       visualNotes?: string;
       photoDataUrl?: string;
-      photoDataUrls?: string[];
     }) => {
       const now = new Date().toISOString();
       const item: AccessoryItem = {
@@ -1199,40 +1173,20 @@ export function useShopData(
         createdAt: now,
         updatedAt: now,
       };
-      const combinedPhotos = Array.from(
-        new Set([
-          ...(Array.isArray(input.photoDataUrls) ? input.photoDataUrls : []),
-          ...(input.photoDataUrl ? [input.photoDataUrl] : []),
-        ])
-      ).filter((p) => typeof p === 'string' && p.startsWith('data:image/'));
-
-      if (combinedPhotos.length > 0 && accountScope) {
-        const galleries = saveAccessoryPhotoGallery(accountScope, item.id, combinedPhotos);
-        setAccessoryPhotoGalleries(galleries);
-        setAccessoryPhotos(loadAccessoryPhotos(accountScope));
+      if (input.photoDataUrl && accountScope) {
+        setAccessoryPhotos(saveAccessoryPhoto(accountScope, item.id, input.photoDataUrl));
       }
       updateState((prev) => ({
         ...prev,
         accessories: [item, ...prev.accessories],
       }));
       if (isCloudVerified) {
-        void createAccessoryInFirestore(item).catch(() => undefined);
+        await createAccessoryInFirestore(item);
       }
-      showNotice('Aksesuar çevrimdışı kaydedildi');
+      showNotice('Aksesuar kaydedildi');
       return item;
     },
     [accountScope, activeOwnerId, cleanDealerId, isCloudVerified, showNotice, updateState]
-  );
-
-  const updateAccessoryPhotos = useCallback(
-    async (id: string, photos: string[]) => {
-      if (!accountScope) return;
-      const galleries = saveAccessoryPhotoGallery(accountScope, id, photos);
-      setAccessoryPhotoGalleries(galleries);
-      setAccessoryPhotos(loadAccessoryPhotos(accountScope));
-      showNotice('Ürün fotoğrafları güncellendi');
-    },
-    [accountScope, showNotice]
   );
 
   const sellAccessory = useCallback(
@@ -1284,9 +1238,7 @@ export function useShopData(
   const deleteAccessory = useCallback(
     async (id: string) => {
       if (accountScope) {
-        const galleries = removeAccessoryPhotoGallery(accountScope, id);
-        setAccessoryPhotoGalleries(galleries);
-        setAccessoryPhotos(loadAccessoryPhotos(accountScope));
+        setAccessoryPhotos(removeAccessoryPhoto(accountScope, id));
       }
       recordDeletedTombstone(id);
       updateState((prev) => ({
@@ -1294,7 +1246,7 @@ export function useShopData(
         accessories: prev.accessories.filter((a) => a.id !== id),
       }));
       if (isCloudVerified) {
-        void deleteDocFromFirestore('accessories', id).catch(() => undefined);
+        await deleteDocFromFirestore('accessories', id);
       }
       showNotice('Aksesuar silindi');
     },
@@ -1573,7 +1525,6 @@ export function useShopData(
     mismatchedGoogleEmail: syncEval.status === 'email-mismatch' ? syncEval.googleEmail : null,
     data,
     accessoryPhotos,
-    accessoryPhotoGalleries,
     repairPhotos,
     isSyncing,
     lastSyncedAt,
@@ -1590,7 +1541,6 @@ export function useShopData(
     updateRepairStatus,
     deleteRepair,
     addAccessory,
-    updateAccessoryPhotos,
     sellAccessory,
     adjustAccessoryStock,
     deleteAccessory,
