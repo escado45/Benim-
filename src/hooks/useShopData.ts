@@ -771,7 +771,7 @@ export function useShopData(
       );
       return ticket;
     },
-    [accountScope, activeOwnerId, clearDeletedTombstone, isCloudVerified, showNotice, updateState]
+    [accountScope, activeOwnerId, cleanDealerId, clearDeletedTombstone, isCloudVerified, showNotice, updateState]
   );
 
   const updateRepair = useCallback(
@@ -846,6 +846,7 @@ export function useShopData(
             creditToCreate = {
               id: autoCreditId,
               ownerId: activeOwnerId,
+              ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
               customerName: updatedTicket.customerName || 'İsimsiz Müşteri',
               phone: updatedTicket.phone,
               description: buildRepairCreditDescription(updatedTicket.issue),
@@ -881,6 +882,7 @@ export function useShopData(
             cashToCreate = {
               id: autoCashId,
               ownerId: activeOwnerId,
+              ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
               type: 'Gelir',
               category: 'Teknik Servis',
               description: buildRepairCashDescription(
@@ -942,6 +944,7 @@ export function useShopData(
     [
       accountScope,
       activeOwnerId,
+      cleanDealerId,
       clearDeletedTombstone,
       isCloudVerified,
       recordDeletedTombstone,
@@ -992,6 +995,7 @@ export function useShopData(
           ? {
               id: autoCashId,
               ownerId: activeOwnerId,
+              ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
               type: 'Gelir',
               category: 'Teknik Servis',
               description: buildRepairCashDescription(ticket.customerName, ticket.issue),
@@ -1058,6 +1062,7 @@ export function useShopData(
     },
     [
       activeOwnerId,
+      cleanDealerId,
       clearDeletedTombstone,
       isCloudVerified,
       recordDeletedTombstone,

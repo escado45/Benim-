@@ -63,6 +63,12 @@ service cloud.firestore {
       return !('dealerId' in data) || (data.dealerId is string && data.dealerId.size() <= 40);
     }
 
+    function isOwnDealerIdOnCreate(data) {
+      return !('dealerId' in data)
+        || isSuperAdmin()
+        || (isActiveDealer() && data.dealerId == get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data.dealerId);
+    }
+
     // --- Validation Blueprints (Anti-Update-Gap) ---
 
     function isValidSystemAdmin(data) {
@@ -446,6 +452,7 @@ service cloud.firestore {
         && isValidId(repairId)
         && isValidRepair(incoming())
         && isOwner(incoming().ownerId)
+        && isOwnDealerIdOnCreate(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
@@ -478,6 +485,7 @@ service cloud.firestore {
         && isValidId(accessoryId)
         && isValidAccessory(incoming())
         && isOwner(incoming().ownerId)
+        && isOwnDealerIdOnCreate(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
@@ -508,6 +516,7 @@ service cloud.firestore {
         && isValidId(deviceId)
         && isValidDevice(incoming())
         && isOwner(incoming().ownerId)
+        && isOwnDealerIdOnCreate(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
@@ -561,6 +570,7 @@ service cloud.firestore {
         && isValidId(creditId)
         && isValidCredit(incoming())
         && isOwner(incoming().ownerId)
+        && isOwnDealerIdOnCreate(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
@@ -591,6 +601,7 @@ service cloud.firestore {
         && isValidId(entryId)
         && isValidCashEntry(incoming())
         && isOwner(incoming().ownerId)
+        && isOwnDealerIdOnCreate(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()

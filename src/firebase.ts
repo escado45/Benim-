@@ -22,6 +22,10 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import { formatFirebaseAuthError } from './utils/firebaseErrorMapper';
+
+export const ACTIVE_FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const ACTIVE_FIRESTORE_DB_ID = firebaseConfig.firestoreDatabaseId;
 
 const app = initializeApp(firebaseConfig);
 
@@ -108,45 +112,7 @@ async function testConnection() {
 void testConnection();
 
 export function mapFirebaseAuthError(error: unknown): string {
-  const code =
-    typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code?: unknown }).code ?? '')
-      : '';
-  const msg = error instanceof Error ? error.message : String(error ?? '');
-
-  if (
-    code === 'auth/invalid-credential' ||
-    code === 'auth/wrong-password' ||
-    code === 'auth/user-not-found' ||
-    msg.includes('invalid-credential')
-  ) {
-    return 'E-posta adresi veya şifre hatalı. Lütfen bilgilerinizi kontrol edin.';
-  }
-  if (code === 'auth/invalid-email') {
-    return 'Geçersiz e-posta adresi biçimi.';
-  }
-  if (code === 'auth/email-already-in-use') {
-    return 'Bu e-posta adresi Firebase üzerinde zaten kayıtlı.';
-  }
-  if (code === 'auth/weak-password') {
-    return 'Şifre en az 6 karakter uzunluğunda olmalıdır.';
-  }
-  if (code === 'auth/too-many-requests') {
-    return 'Çok fazla başarısız deneme yapıldı. Lütfen birkaç dakika sonra tekrar deneyin.';
-  }
-  if (code === 'auth/requires-recent-login') {
-    return 'Güvenlik nedeniyle bu işlem için mevcut şifrenizle yeniden doğrulama gereklidir.';
-  }
-  if (code === 'auth/operation-not-allowed') {
-    return 'Firebase Console üzerinden E-posta/Şifre giriş yöntemi henüz etkinleştirilmemiş.';
-  }
-  if (code === 'auth/network-request-failed') {
-    return 'İnternet bağlantısı kurulamadı. Lütfen bağlantınızı kontrol edip tekrar deneyin.';
-  }
-  if (code === 'auth/user-disabled') {
-    return 'Bu hesap devre dışı bırakılmıştır.';
-  }
-  return 'Kimlik doğrulama işlemi tamamlanamadı. Lütfen bilgilerinizi kontrol edin.';
+  return formatFirebaseAuthError(error, ACTIVE_FIREBASE_PROJECT_ID);
 }
 
 export async function signInWithGoogle(expectedEmail?: string) {
@@ -230,7 +196,11 @@ export async function sendCurrentUserEmailVerification(): Promise<void> {
 export async function reloadCurrentUser(): Promise<boolean> {
   if (!auth.currentUser) return false;
   await auth.currentUser.reload();
-  return Boolean(auth.currentUser.emailVerified);
+  if (auth.currentUser.emailVerified) {
+    await auth.currentUser.getIdToken(true);
+    return true;
+  }
+  return false;
 }
 
 export async function signOutUser() {

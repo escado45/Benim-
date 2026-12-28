@@ -1,0 +1,38 @@
+rules_version = '2';
+
+// Cadde GSM - Firebase Storage Security Rules
+// Deploy in Firebase Console -> Storage -> Rules (or via Firebase CLI)
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'cyberufi@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidMediaUpload() {
+      return request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('image/.*')
+          || request.resource.contentType == 'application/pdf'
+        );
+    }
+
+    // Strictly isolated per-dealer media folder: dealers/{dealerUid}/...
+    match /dealers/{dealerUid}/{allPaths=**} {
+      allow read: if isSuperAdmin() || (isSignedIn() && request.auth.uid == dealerUid);
+      allow write: if isValidMediaUpload() && (isSuperAdmin() || (isSignedIn() && request.auth.uid == dealerUid));
+      allow delete: if isSuperAdmin() || (isSignedIn() && request.auth.uid == dealerUid);
+    }
+
+    // Default Deny everything else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

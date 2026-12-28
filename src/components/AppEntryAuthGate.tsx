@@ -244,12 +244,12 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
         setAdminError('E-posta doğrulaması henüz tamamlanmamış. Gelen kutunuzdaki bağlantıya tıklayın.');
         return;
       }
-      if (!googleUser?.uid && !adminEmail) {
-        setAdminError('Oturum bulunamadı. Lütfen tekrar giriş yapın.');
-        return;
-      }
-      const cleanEmail = adminEmail.trim().toLowerCase() || SUPER_ADMIN_EMAIL;
-      const uid = googleUser?.uid ?? '';
+      const { auth } = await import('../firebase');
+      const uid = auth.currentUser?.uid || googleUser?.uid || '';
+      const cleanEmail =
+        auth.currentUser?.email?.trim().toLowerCase() ||
+        adminEmail.trim().toLowerCase() ||
+        SUPER_ADMIN_EMAIL;
       if (!uid) {
         setAdminError('Firebase oturumu yenilenemedi. Şifrenizle tekrar giriş yapın.');
         return;

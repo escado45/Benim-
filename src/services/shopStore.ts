@@ -166,11 +166,10 @@ export async function fetchAllFromFirestore(uid: string): Promise<ShopDataState>
     }
   };
 
-  const [repairs, accessories, devices, sharedDevices, credits, cashEntries] = await Promise.all([
+  const [repairs, accessories, devices, credits, cashEntries] = await Promise.all([
     fetchCollection<RepairTicket>('repairs'),
     fetchCollection<AccessoryItem>('accessories'),
     fetchCollection<DeviceItem>('devices'),
-    fetchCollection<SharedDevice>('shared_devices'),
     fetchCollection<CreditRecord>('credits'),
     fetchCollection<CashEntry>('cash_entries'),
   ]);
@@ -179,7 +178,7 @@ export async function fetchAllFromFirestore(uid: string): Promise<ShopDataState>
     repairs: repairs.map((r) => normalizeRepairTicket(r)),
     accessories,
     devices,
-    sharedDevices,
+    sharedDevices: [],
     credits,
     cashEntries,
   };

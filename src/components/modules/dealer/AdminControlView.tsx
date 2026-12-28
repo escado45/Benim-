@@ -27,7 +27,7 @@ import {
   Users,
 } from 'lucide-react';
 import { DealerRecordsModal } from './DealerRecordsModal';
-import { mapFirebaseAuthError } from '../../../firebase';
+import { ACTIVE_FIREBASE_PROJECT_ID, mapFirebaseAuthError } from '../../../firebase';
 import {
   createCentralDealer,
   deleteCentralDealer,
@@ -1135,7 +1135,13 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               </span>
             </div>
 
-            <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+            <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3 grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs">
+              <div>
+                <div className="text-[10px] font-bold uppercase text-slate-400">Bağlı Firebase Projesi</div>
+                <div className="font-mono font-bold text-blue-800 mt-0.5 truncate" title={ACTIVE_FIREBASE_PROJECT_ID}>
+                  {ACTIVE_FIREBASE_PROJECT_ID}
+                </div>
+              </div>
               <div>
                 <div className="text-[10px] font-bold uppercase text-slate-400">Son Bulut Eşitleme</div>
                 <div className="font-mono font-semibold text-slate-800 mt-0.5">
