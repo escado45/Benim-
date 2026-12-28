@@ -25,16 +25,30 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'cyberufi@gmail.com' && request.auth.token.email_verified == true)
+        || (
+          exists(/databases/$(database)/documents/system_admins/$(request.auth.uid))
+          && get(/databases/$(database)/documents/system_admins/$(request.auth.uid)).data.role == 'super_admin'
+          && get(/databases/$(database)/documents/system_admins/$(request.auth.uid)).data.email == 'cyberufi@gmail.com'
+        )
+      );
+    }
+
+    function isActiveDealer() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/dealers/$(request.auth.uid))
+        && get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data.role == 'dealer'
+        && get(/databases/$(database)/documents/dealers/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isAuthorizedAccount() {
+      return isSuperAdmin() || isActiveDealer();
     }
 
     function isOwner(ownerId) {
-      return isVerifiedUser() && request.auth.uid == ownerId;
-    }
-
-    function isAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'cyberufi@gmail.com';
+      return isAuthorizedAccount() && request.auth.uid == ownerId;
     }
 
     function isValidNonNegNumber(val, maxVal) {
@@ -45,7 +59,99 @@ service cloud.firestore {
       return (val is int || val is float) && val > 0 && val <= maxVal;
     }
 
+    function isValidOptionalDealerId(data) {
+      return !('dealerId' in data) || (data.dealerId is string && data.dealerId.size() <= 40);
+    }
+
     // --- Validation Blueprints (Anti-Update-Gap) ---
+
+    function isValidSystemAdmin(data) {
+      return data.keys().hasAll([
+        'email', 'role', 'passwordChanged', 'lastLoginAt', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'email', 'role', 'passwordChanged', 'lastLoginAt', 'createdAt', 'updatedAt'
+      ])
+      && data.email is string && data.email == 'cyberufi@gmail.com' && data.email.size() <= 120
+      && data.role == 'super_admin'
+      && data.passwordChanged is bool
+      && data.lastLoginAt is string && data.lastLoginAt.size() <= 40
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCentralDealer(data) {
+      return data.keys().hasAll([
+        'dealerId', 'dealerName', 'city', 'email', 'username', 'phone',
+        'role', 'status', 'statusReason', 'mustChangePassword',
+        'lastLoginAt', 'lastActiveAt', 'createdBy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'dealerId', 'dealerName', 'city', 'email', 'username', 'phone',
+        'role', 'status', 'statusReason', 'mustChangePassword',
+        'lastLoginAt', 'lastActiveAt', 'createdBy', 'createdAt', 'updatedAt'
+      ])
+      && data.dealerId is string && data.dealerId.size() >= 4 && data.dealerId.size() <= 40 && data.dealerId.matches('^[A-Z0-9\\-]+$')
+      && data.dealerName is string && data.dealerName.size() >= 2 && data.dealerName.size() <= 100
+      && data.city is string && data.city.size() >= 2 && data.city.size() <= 40
+      && data.email is string && data.email.size() >= 5 && data.email.size() <= 120
+      && data.username is string && data.username.size() >= 2 && data.username.size() <= 40
+      && data.phone is string && data.phone.size() <= 30
+      && data.role == 'dealer'
+      && data.status in ['active', 'frozen', 'deleted']
+      && data.statusReason is string && data.statusReason.size() <= 200
+      && data.mustChangePassword is bool
+      && data.lastLoginAt is string && data.lastLoginAt.size() <= 40
+      && data.lastActiveAt is string && data.lastActiveAt.size() <= 40
+      && isValidId(data.createdBy)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidRegisteredDevice(data) {
+      return data.keys().hasAll([
+        'identityCode', 'dealerUid', 'dealerId', 'dealerName', 'email', 'city',
+        'role', 'platform', 'deviceModel', 'osVersion', 'appVersion',
+        'status', 'statusReason', 'lastActiveAt', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'identityCode', 'dealerUid', 'dealerId', 'dealerName', 'email', 'city',
+        'role', 'platform', 'deviceModel', 'osVersion', 'appVersion',
+        'status', 'statusReason', 'lastActiveAt', 'createdAt', 'updatedAt'
+      ])
+      && data.identityCode is string && data.identityCode.size() >= 2 && data.identityCode.size() <= 40
+      && isValidId(data.dealerUid)
+      && data.dealerId is string && data.dealerId.size() <= 40
+      && data.dealerName is string && data.dealerName.size() <= 100
+      && data.email is string && data.email.size() <= 120
+      && data.city is string && data.city.size() <= 40
+      && data.role in ['admin', 'dealer']
+      && data.platform in ['android-apk', 'web-mobile', 'web-desktop']
+      && data.deviceModel is string && data.deviceModel.size() <= 100
+      && data.osVersion is string && data.osVersion.size() <= 60
+      && data.appVersion is string && data.appVersion.size() <= 40
+      && data.status in ['active', 'revoked']
+      && data.statusReason is string && data.statusReason.size() <= 200
+      && data.lastActiveAt is string && data.lastActiveAt.size() <= 40
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+        'actorUid', 'actorEmail', 'action', 'target', 'details', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'actorUid', 'actorEmail', 'action', 'target', 'details', 'createdAt'
+      ])
+      && isValidId(data.actorUid)
+      && data.actorUid == request.auth.uid
+      && data.actorEmail is string && data.actorEmail.size() <= 120
+      && data.action is string && data.action.size() >= 2 && data.action.size() <= 60
+      && data.target is string && data.target.size() <= 120
+      && data.details is string && data.details.size() <= 300
+      && data.createdAt is timestamp;
+    }
 
     function isValidRepair(data) {
       return data.keys().hasAll([
@@ -54,12 +160,12 @@ service cloud.firestore {
         'warrantyMonths', 'warrantyEndsAt', 'deliveredAt', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'ownerId', 'customerName', 'phone', 'deviceModel', 'imei',
+        'ownerId', 'dealerId', 'customerName', 'phone', 'deviceModel', 'imei',
         'issue', 'estimatedPrice', 'deposit', 'status', 'notes',
         'warrantyMonths', 'warrantyEndsAt', 'deliveredAt', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
-      && data.ownerId == request.auth.uid
+      && isValidOptionalDealerId(data)
       && data.customerName is string && data.customerName.size() <= 100
       && data.phone is string && data.phone.size() <= 30
       && data.deviceModel is string && data.deviceModel.size() <= 100
@@ -83,11 +189,11 @@ service cloud.firestore {
         'stock', 'minStock', 'qrCode', 'visualNotes', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'ownerId', 'name', 'category', 'costPrice', 'salePrice',
+        'ownerId', 'dealerId', 'name', 'category', 'costPrice', 'salePrice',
         'stock', 'minStock', 'qrCode', 'visualNotes', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
-      && data.ownerId == request.auth.uid
+      && isValidOptionalDealerId(data)
       && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
       && data.category in ['Kılıf', 'Ekran Koruyucu', 'Şarj & Kablo', 'Kulaklık', 'Diğer']
       && isValidNonNegNumber(data.costPrice, 1000000)
@@ -106,11 +212,11 @@ service cloud.firestore {
         'buyPrice', 'sellPrice', 'status', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'ownerId', 'brandModel', 'specs', 'condition', 'imei',
+        'ownerId', 'dealerId', 'brandModel', 'specs', 'condition', 'imei',
         'buyPrice', 'sellPrice', 'status', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
-      && data.ownerId == request.auth.uid
+      && isValidOptionalDealerId(data)
       && data.brandModel is string && data.brandModel.size() >= 2 && data.brandModel.size() <= 120
       && data.specs is string && data.specs.size() <= 120
       && data.condition in ['Sıfır', 'İkinci El', 'Yurt Dışı']
@@ -128,11 +234,11 @@ service cloud.firestore {
         'status', 'contactPhone', 'notes', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'ownerId', 'dealerName', 'brandModel', 'specs', 'poolPrice',
+        'ownerId', 'dealerId', 'dealerName', 'brandModel', 'specs', 'poolPrice',
         'status', 'contactPhone', 'notes', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
-      && data.ownerId == request.auth.uid
+      && isValidOptionalDealerId(data)
       && data.dealerName is string && data.dealerName.size() >= 2 && data.dealerName.size() <= 100
       && data.brandModel is string && data.brandModel.size() >= 2 && data.brandModel.size() <= 120
       && data.specs is string && data.specs.size() <= 120
@@ -151,12 +257,12 @@ service cloud.firestore {
         'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'ownerId', 'customerName', 'phone', 'description',
+        'ownerId', 'dealerId', 'customerName', 'phone', 'description',
         'totalAmount', 'paidAmount', 'dueDate', 'status',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
-      && data.ownerId == request.auth.uid
+      && isValidOptionalDealerId(data)
       && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
       && data.phone is string && data.phone.size() <= 30
       && data.description is string && data.description.size() >= 1 && data.description.size() <= 250
@@ -175,11 +281,11 @@ service cloud.firestore {
         'amount', 'paymentMethod', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
-        'ownerId', 'type', 'category', 'description',
+        'ownerId', 'dealerId', 'type', 'category', 'description',
         'amount', 'paymentMethod', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
-      && data.ownerId == request.auth.uid
+      && isValidOptionalDealerId(data)
       && data.type in ['Gelir', 'Gider']
       && data.category in [
         'Teknik Servis', 'Aksesuar', 'Cihaz Satış',
@@ -214,172 +320,317 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
-    // --- Collection Rules ---
+    // --- Centralized Governance Collections ---
 
-    match /repairs/{repairId} {
-      allow get: if isVerifiedUser() && isValidId(repairId) && isOwner(existing().ownerId);
-      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
-      allow create: if isVerifiedUser()
-        && isValidId(repairId)
-        && isValidRepair(incoming())
+    match /system_admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid && isSuperAdmin();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(adminUid)
+        && isValidSystemAdmin(incoming())
+        && request.auth.uid == adminUid
+        && isSuperAdmin()
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
-        && isValidId(repairId)
-        && isValidRepair(incoming())
-        && isOwner(existing().ownerId)
-        && incoming().ownerId == existing().ownerId
+      allow update: if isSignedIn()
+        && isValidId(adminUid)
+        && isValidSystemAdmin(incoming())
+        && request.auth.uid == adminUid
+        && isSuperAdmin()
+        && incoming().email == existing().email
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['passwordChanged', 'lastLoginAt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /dealers/{dealerUid} {
+      allow get: if isSignedIn()
+        && isValidId(dealerUid)
+        && (request.auth.uid == dealerUid || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
+        && isValidId(dealerUid)
+        && isValidCentralDealer(incoming())
+        && isSuperAdmin()
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(dealerUid)
+        && isValidCentralDealer(incoming())
+        && incoming().dealerId == existing().dealerId
+        && incoming().email == existing().email
+        && incoming().role == existing().role
+        && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'deposit', 'warrantyEndsAt', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'dealerName', 'city', 'phone', 'username', 'status', 'statusReason', 'mustChangePassword', 'updatedAt'
+          ]))
+          || (
+            isActiveDealer()
+            && request.auth.uid == dealerUid
+            && incoming().status == existing().status
+            && incoming().statusReason == existing().statusReason
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastLoginAt', 'lastActiveAt', 'mustChangePassword', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(dealerUid) && isSuperAdmin();
+    }
+
+    match /registered_devices/{deviceId} {
+      allow get: if isSignedIn()
+        && isValidId(deviceId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().dealerUid == request.auth.uid));
+      allow list: if isSuperAdmin()
+        || (isActiveDealer() && existing().dealerUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(deviceId)
+        && isValidRegisteredDevice(incoming())
+        && isAuthorizedAccount()
+        && incoming().dealerUid == request.auth.uid
+        && incoming().status == 'active'
+        && ((isSuperAdmin() && incoming().role == 'admin') || (isActiveDealer() && incoming().role == 'dealer'))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(deviceId)
+        && isValidRegisteredDevice(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isSuperAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'dealerUid', 'dealerId', 'dealerName', 'email', 'city', 'deviceModel', 'osVersion', 'appVersion', 'status', 'statusReason', 'lastActiveAt', 'updatedAt'
+          ]))
+          || (
+            isActiveDealer()
+            && existing().dealerUid == request.auth.uid
+            && incoming().dealerUid == existing().dealerUid
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().statusReason == existing().statusReason
+            && existing().status != 'revoked'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'dealerId', 'dealerName', 'email', 'city', 'deviceModel', 'osVersion', 'appVersion', 'lastActiveAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(deviceId) && isSuperAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && isSuperAdmin()
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // --- Strictly Per-Dealer Isolated Shop Collections ---
+
+    match /repairs/{repairId} {
+      allow get: if isValidId(repairId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
+      allow list: if isSuperAdmin()
+        || (isActiveDealer() && existing().ownerId == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(repairId)
+        && isValidRepair(incoming())
+        && isOwner(incoming().ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(repairId)
+        && isValidRepair(incoming())
+        && (isSuperAdmin() || isOwner(existing().ownerId))
+        && incoming().ownerId == existing().ownerId
+        && (!('dealerId' in existing()) || incoming().dealerId == existing().dealerId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'deposit', 'warrantyEndsAt', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
             'customerName', 'phone', 'deviceModel', 'imei', 'issue',
             'estimatedPrice', 'deposit', 'status', 'notes',
             'warrantyMonths', 'warrantyEndsAt', 'deliveredAt', 'updatedAt'
           ])
         );
-      allow delete: if isVerifiedUser() && isValidId(repairId) && isOwner(existing().ownerId);
+      allow delete: if isValidId(repairId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
     }
 
     match /accessories/{accessoryId} {
-      allow get: if isVerifiedUser() && isValidId(accessoryId) && isOwner(existing().ownerId);
-      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
-      allow create: if isVerifiedUser()
+      allow get: if isValidId(accessoryId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
+      allow list: if isSuperAdmin()
+        || (isActiveDealer() && existing().ownerId == request.auth.uid);
+      allow create: if isSignedIn()
         && isValidId(accessoryId)
         && isValidAccessory(incoming())
+        && isOwner(incoming().ownerId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(accessoryId)
         && isValidAccessory(incoming())
-        && isOwner(existing().ownerId)
+        && (isSuperAdmin() || isOwner(existing().ownerId))
         && incoming().ownerId == existing().ownerId
+        && (!('dealerId' in existing()) || incoming().dealerId == existing().dealerId)
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
+          isSuperAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'category', 'costPrice', 'salePrice', 'stock', 'minStock', 'qrCode', 'visualNotes', 'updatedAt'
           ])
         );
-      allow delete: if isVerifiedUser() && isValidId(accessoryId) && isOwner(existing().ownerId);
+      allow delete: if isValidId(accessoryId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
     }
 
     match /devices/{deviceId} {
-      allow get: if isVerifiedUser() && isValidId(deviceId) && isOwner(existing().ownerId);
-      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
-      allow create: if isVerifiedUser()
+      allow get: if isValidId(deviceId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
+      allow list: if isSuperAdmin()
+        || (isActiveDealer() && existing().ownerId == request.auth.uid);
+      allow create: if isSignedIn()
         && isValidId(deviceId)
         && isValidDevice(incoming())
+        && isOwner(incoming().ownerId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(deviceId)
         && isValidDevice(incoming())
-        && isOwner(existing().ownerId)
-        && existing().status != 'Satıldı'
+        && (isSuperAdmin() || (isOwner(existing().ownerId) && existing().status != 'Satıldı'))
         && incoming().ownerId == existing().ownerId
+        && (!('dealerId' in existing()) || incoming().dealerId == existing().dealerId)
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
+          isSuperAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
             'brandModel', 'specs', 'condition', 'imei', 'buyPrice', 'sellPrice', 'status', 'updatedAt'
           ])
         );
-      allow delete: if isVerifiedUser() && isValidId(deviceId) && isOwner(existing().ownerId);
+      allow delete: if isValidId(deviceId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
     }
 
     match /shared_devices/{sharedDeviceId} {
-      allow get: if isVerifiedUser() && isValidId(sharedDeviceId) && isOwner(existing().ownerId);
-      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
-      allow create: if isVerifiedUser()
+      allow get: if isValidId(sharedDeviceId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
         && isValidId(sharedDeviceId)
         && isValidSharedDevice(incoming())
+        && isSuperAdmin()
+        && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(sharedDeviceId)
         && isValidSharedDevice(incoming())
-        && isOwner(existing().ownerId)
-        && existing().status != 'Satıldı'
-        && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'dealerName', 'brandModel', 'specs', 'poolPrice', 'status', 'contactPhone', 'notes', 'updatedAt'
-          ])
-        );
-      allow delete: if isVerifiedUser() && isValidId(sharedDeviceId) && isOwner(existing().ownerId);
-    }
-
-    match /credits/{creditId} {
-      allow get: if isVerifiedUser() && isValidId(creditId) && isOwner(existing().ownerId);
-      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
-      allow create: if isVerifiedUser()
-        && isValidId(creditId)
-        && isValidCredit(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
-        && isValidId(creditId)
-        && isValidCredit(incoming())
-        && isOwner(existing().ownerId)
-        && existing().status != 'Kapandı'
-        && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'status', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'customerName', 'phone', 'description', 'totalAmount', 'paidAmount', 'dueDate', 'status', 'updatedAt'
-          ])
-        );
-      allow delete: if isVerifiedUser() && isValidId(creditId) && isOwner(existing().ownerId);
-    }
-
-    match /cash_entries/{entryId} {
-      allow get: if isVerifiedUser() && isValidId(entryId) && isOwner(existing().ownerId);
-      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
-      allow create: if isVerifiedUser()
-        && isValidId(entryId)
-        && isValidCashEntry(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
-        && isValidId(entryId)
-        && isValidCashEntry(incoming())
-        && isOwner(existing().ownerId)
+        && isSuperAdmin()
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'type', 'category', 'description', 'amount', 'paymentMethod', 'updatedAt'
+          'dealerName', 'brandModel', 'specs', 'poolPrice', 'status', 'contactPhone', 'notes', 'updatedAt'
         ]);
-      allow delete: if isVerifiedUser() && isValidId(entryId) && isOwner(existing().ownerId);
+      allow delete: if isValidId(sharedDeviceId) && isSuperAdmin();
+    }
+
+    match /credits/{creditId} {
+      allow get: if isValidId(creditId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
+      allow list: if isSuperAdmin()
+        || (isActiveDealer() && existing().ownerId == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(creditId)
+        && isValidCredit(incoming())
+        && isOwner(incoming().ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(creditId)
+        && isValidCredit(incoming())
+        && (isSuperAdmin() || (isOwner(existing().ownerId) && existing().status != 'Kapandı'))
+        && incoming().ownerId == existing().ownerId
+        && (!('dealerId' in existing()) || incoming().dealerId == existing().dealerId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'status', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'customerName', 'phone', 'description', 'totalAmount', 'paidAmount', 'dueDate', 'status', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(creditId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
+    }
+
+    match /cash_entries/{entryId} {
+      allow get: if isValidId(entryId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
+      allow list: if isSuperAdmin()
+        || (isActiveDealer() && existing().ownerId == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(entryId)
+        && isValidCashEntry(incoming())
+        && isOwner(incoming().ownerId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(entryId)
+        && isValidCashEntry(incoming())
+        && (isSuperAdmin() || isOwner(existing().ownerId))
+        && incoming().ownerId == existing().ownerId
+        && (!('dealerId' in existing()) || incoming().dealerId == existing().dealerId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'type', 'category', 'description', 'amount', 'paymentMethod', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(entryId)
+        && (isSuperAdmin() || (isActiveDealer() && existing().ownerId == request.auth.uid));
     }
 
     match /dealer_products/{productId} {
-      allow get: if isValidId(productId) && (existing().approvalStatus == 'approved' || isAdmin());
-      allow list: if existing().approvalStatus == 'approved' || isAdmin();
-      allow create: if isAdmin()
+      allow get: if isValidId(productId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
         && isValidId(productId)
         && isValidDealerProduct(incoming())
+        && isSuperAdmin()
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isAdmin()
+      allow update: if isSignedIn()
         && isValidId(productId)
         && isValidDealerProduct(incoming())
+        && isSuperAdmin()
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'approvalStatus', 'sold', 'title', 'description', 'price', 'contactPhone', 'updatedAt'
         ]);
-      allow delete: if isAdmin() && isValidId(productId);
+      allow delete: if isValidId(productId) && isSuperAdmin();
     }
   }
 }

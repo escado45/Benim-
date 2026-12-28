@@ -2,21 +2,37 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
-  ArrowRight,
-  CheckCircle2,
   Cloud,
+  KeyRound,
   Lock,
   Mail,
+  RefreshCw,
   Shield,
   ShieldAlert,
 } from 'lucide-react';
 import { CaddeGsmLogo } from './CaddeGsmLogo';
 import {
+  mapFirebaseAuthError,
+  reloadCurrentUser,
+  sendCurrentUserEmailVerification,
+  signInWithEmailPassword,
+  signOutUser,
+} from '../firebase';
+import {
   DealerApiError,
+  getOrCreateDeviceId,
   loginAdmin,
   loginDealer,
-  setupAdminPasscode,
 } from '../services/dealerNetworkApi';
+import {
+  checkCentralDeviceRevoked,
+  getDealerProfileByUid,
+  getOrInitSuperAdminProfile,
+  recordDealerActivity,
+  upsertCentralDevice,
+} from '../services/firebaseDealerService';
+import { collectClientDeviceInfo } from '../utils/deviceIdentity';
+import { canDealerAccessSystem } from '../utils/dealerDirectory';
 import {
   isAndroidNativeApk,
   loadSavedGmails,
@@ -43,25 +59,32 @@ interface AppEntryAuthGateProps {
   networkStatus: NetworkStatusSummary;
   isStatusLoading: boolean;
   googleUser: User | null;
-  isCloudVerified: boolean;
   lockdownState: AppLockdownState | null;
   onClearLockdown: () => void;
   onGoogleSignIn: (
     expectedEmail?: string
   ) => Promise<{ ok: boolean; email?: string; error?: string }>;
-  onAdminAuthenticated: (token: string, adminEmail: string) => void;
-  onDealerAuthenticated: (token: string, dealer: DealerSessionProfile) => void;
+  onAdminAuthenticated: (
+    token: string | null,
+    adminEmail: string,
+    options?: { uid?: string; requirePasswordChange?: boolean }
+  ) => void;
+  onDealerAuthenticated: (token: string | null, dealer: DealerSessionProfile) => void;
   onSecurityEnforced: (
     type: 'wiped' | 'banned' | 'locked' | 'kicked',
     message: string
   ) => Promise<void>;
 }
 
+function buildDeviceIdentityCode(deviceId: string): string {
+  const clean = deviceId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  return `CGM-${clean.slice(-6).padStart(6, '0')}`;
+}
+
 export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
   networkStatus,
   isStatusLoading,
   googleUser,
-  isCloudVerified,
   lockdownState,
   onClearLockdown,
   onGoogleSignIn,
@@ -77,22 +100,15 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
   const secretTapRef = useRef<SecretTapState>(createInitialSecretTapState());
 
   // Super Admin state (only visible after 9 consecutive logo taps)
-  const [adminEmail, setAdminEmail] = useState(
-    () => (isSuperAdminEmail(googleUser?.email) ? SUPER_ADMIN_EMAIL : '')
-  );
-  const [adminPasscode, setAdminPasscode] = useState('');
-  const [adminConfirmPasscode, setAdminConfirmPasscode] = useState('');
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
   const [adminError, setAdminError] = useState<string | null>(null);
+  const [adminVerifyPending, setAdminVerifyPending] = useState(false);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
   const [isAdminBusy, setIsAdminBusy] = useState(false);
 
-  // Dealer 2-step state: Step 1 Gmail -> Step 2 Admin-issued Username & Password
-  const [dealerStep, setDealerStep] = useState<1 | 2>(
-    googleUser?.email && !isSuperAdminEmail(googleUser.email) ? 2 : 1
-  );
-  const [dealerEmail, setDealerEmail] = useState(
-    googleUser?.email && !isSuperAdminEmail(googleUser.email) ? googleUser.email : ''
-  );
-  const [dealerUsername, setDealerUsername] = useState('');
+  // Public Dealer login state (Email + Password via real Firebase Auth)
+  const [dealerEmail, setDealerEmail] = useState('');
   const [dealerPassword, setDealerPassword] = useState('');
   const [dealerError, setDealerError] = useState<string | null>(null);
   const [isDealerBusy, setIsDealerBusy] = useState(false);
@@ -100,16 +116,9 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
 
   useEffect(() => {
     if (!googleUser?.email) return;
-    const cleanGoogleEmail = googleUser.email.trim().toLowerCase();
-    if (hiddenAdminOpen) {
-      if (isSuperAdminEmail(cleanGoogleEmail)) {
-        setAdminEmail(cleanGoogleEmail);
-        setAdminError(null);
-      }
-    } else if (!isSuperAdminEmail(cleanGoogleEmail)) {
-      setDealerEmail(cleanGoogleEmail);
-      setDealerStep(2);
-      setDealerError(null);
+    const clean = googleUser.email.trim().toLowerCase();
+    if (hiddenAdminOpen && isSuperAdminEmail(clean)) {
+      setAdminEmail(clean);
     }
   }, [googleUser, hiddenAdminOpen]);
 
@@ -118,170 +127,293 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
     secretTapRef.current = nextState;
     if (unlocked) {
       setAdminError(null);
-      setAdminPasscode('');
-      setAdminConfirmPasscode('');
+      setAdminNotice(null);
+      setAdminVerifyPending(false);
+      setAdminPassword('');
       setHiddenAdminOpen(true);
     }
   };
 
   const handleCloseHiddenAdmin = () => {
     setHiddenAdminOpen(false);
-    setAdminPasscode('');
-    setAdminConfirmPasscode('');
+    setAdminPassword('');
     setAdminError(null);
+    setAdminNotice(null);
+    setAdminVerifyPending(false);
     secretTapRef.current = createInitialSecretTapState();
   };
 
-  const handleAdminSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAdminError(null);
-    const cleanEmail = adminEmail.trim().toLowerCase();
-    if (!isSuperAdminEmail(cleanEmail)) {
-      setAdminError('Bu alana yalnızca tanımlı baş yönetici hesabı ile erişilebilir.');
-      return;
+  const completeSuperAdminFirebaseLogin = async (
+    uid: string,
+    email: string,
+    providerId: 'password' | 'google.com',
+    enteredPassword?: string
+  ) => {
+    const profile = await getOrInitSuperAdminProfile(uid, email, providerId);
+    const rawDeviceId = getOrCreateDeviceId();
+    const clientInfo = collectClientDeviceInfo(email);
+    await upsertCentralDevice({
+      deviceId: rawDeviceId,
+      identityCode: buildDeviceIdentityCode(rawDeviceId),
+      dealerUid: uid,
+      dealerId: 'SUPER-ADMIN',
+      dealerName: 'Cadde GSM Baş Yönetici',
+      email,
+      city: 'Merkez',
+      role: 'admin',
+      platform: clientInfo.platform,
+      deviceModel: clientInfo.deviceModel,
+      osVersion: clientInfo.osVersion,
+      appVersion: clientInfo.appVersion,
+    });
+
+    // Silently sync Express admin session if available (non-blocking)
+    let expressToken: string | null = null;
+    if (enteredPassword) {
+      try {
+        const res = await loginAdmin(email, enteredPassword);
+        expressToken = res.token;
+      } catch {
+        // Firebase Auth is primary source of truth; Express token is optional
+      }
     }
-    const clean = adminPasscode.trim();
-    if (clean.length < 4) {
-      setAdminError('Baş yönetici şifresi en az 4 karakter olmalıdır.');
-      return;
-    }
-    if (clean !== adminConfirmPasscode.trim()) {
-      setAdminError('Girilen iki şifre eşleşmiyor.');
-      return;
-    }
-    setIsAdminBusy(true);
-    try {
-      const res = await setupAdminPasscode(cleanEmail, clean);
-      setSavedGmails(rememberGmail(res.adminEmail || cleanEmail));
-      setAdminPasscode('');
-      setAdminConfirmPasscode('');
-      setHiddenAdminOpen(false);
-      onAdminAuthenticated(res.token, res.adminEmail || cleanEmail);
-    } catch (err) {
-      setAdminError(err instanceof Error ? err.message : 'İlk kurulum tamamlanamadı.');
-    } finally {
-      setIsAdminBusy(false);
-    }
+
+    setSavedGmails(rememberGmail(email));
+    setAdminPassword('');
+    setAdminVerifyPending(false);
+    setHiddenAdminOpen(false);
+    onAdminAuthenticated(expressToken, email, {
+      uid,
+      requirePasswordChange: providerId === 'password' && !profile.passwordChanged,
+    });
   };
 
-  const handleAdminLogin = async (e: React.FormEvent) => {
+  const handleAdminEmailPasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdminError(null);
+    setAdminNotice(null);
     const cleanEmail = adminEmail.trim().toLowerCase();
     if (!isSuperAdminEmail(cleanEmail)) {
       setAdminError('Yetkisiz hesap. Yalnızca baş yönetici e-posta adresi ile giriş yapılabilir.');
       return;
     }
-    if (!adminPasscode.trim()) {
+    if (!adminPassword.trim()) {
       setAdminError('Baş yönetici şifresini girin.');
       return;
     }
+
     setIsAdminBusy(true);
     try {
-      const res = await loginAdmin(cleanEmail, adminPasscode.trim());
-      setSavedGmails(rememberGmail(res.adminEmail || cleanEmail));
-      setAdminPasscode('');
-      setHiddenAdminOpen(false);
-      onAdminAuthenticated(res.token, res.adminEmail || cleanEmail);
+      const cred = await signInWithEmailPassword(cleanEmail, adminPassword.trim());
+      try {
+        await completeSuperAdminFirebaseLogin(
+          cred.user.uid,
+          cleanEmail,
+          'password',
+          adminPassword.trim()
+        );
+      } catch (firestoreErr) {
+        const errText = firestoreErr instanceof Error ? firestoreErr.message : '';
+        if (errText.includes('Missing or insufficient permissions') && !cred.user.emailVerified) {
+          try {
+            await sendCurrentUserEmailVerification();
+          } catch {
+            // Ignore rate-limit if already sent recently
+          }
+          setAdminVerifyPending(true);
+          setAdminNotice(
+            `${cleanEmail} adresine güvenlik doğrulama bağlantısı gönderildi. E-postadaki bağlantıya tıkladıktan sonra "Doğrulamayı Kontrol Et" butonuna basın veya Google ile anında doğrulayın.`
+          );
+          return;
+        }
+        throw firestoreErr;
+      }
     } catch (err) {
-      setAdminError(err instanceof Error ? err.message : 'Baş yönetici girişi başarısız.');
+      setAdminError(mapFirebaseAuthError(err));
     } finally {
       setIsAdminBusy(false);
     }
   };
 
-  const handleConnectGmail = async (expectedEmail?: string, target: 'admin' | 'dealer' = 'dealer') => {
-    if (target === 'admin') {
-      setAdminError(null);
-    } else {
-      setDealerError(null);
-    }
-    setIsGoogleBusy(true);
+  const handleCheckAdminVerification = async () => {
+    setAdminError(null);
+    setIsAdminBusy(true);
     try {
-      const result = await onGoogleSignIn(expectedEmail);
-      if (!result.ok) {
-        const msg =
-          result.error ||
-          'Google penceresi açılamadı. Aşağıdan Gmail adresinizi yazarak devam edebilirsiniz.';
-        if (target === 'admin') setAdminError(msg);
-        else setDealerError(msg);
-      } else if (result.email) {
-        setSavedGmails(rememberGmail(result.email));
-        if (target === 'admin') {
-          if (!isSuperAdminEmail(result.email)) {
-            setAdminError('Bu Google hesabı baş yönetici yetkisine sahip değil.');
-          } else {
-            setAdminEmail(result.email);
-          }
-        } else {
-          setDealerEmail(result.email);
-          setDealerStep(2);
-        }
+      const verified = await reloadCurrentUser();
+      if (!verified) {
+        setAdminError('E-posta doğrulaması henüz tamamlanmamış. Gelen kutunuzdaki bağlantıya tıklayın.');
+        return;
       }
-    } catch {
-      const msg = 'Google penceresi açılamadı. Aşağıdan Gmail adresinizi yazarak devam edebilirsiniz.';
-      if (target === 'admin') setAdminError(msg);
-      else setDealerError(msg);
+      if (!googleUser?.uid && !adminEmail) {
+        setAdminError('Oturum bulunamadı. Lütfen tekrar giriş yapın.');
+        return;
+      }
+      const cleanEmail = adminEmail.trim().toLowerCase() || SUPER_ADMIN_EMAIL;
+      const uid = googleUser?.uid ?? '';
+      if (!uid) {
+        setAdminError('Firebase oturumu yenilenemedi. Şifrenizle tekrar giriş yapın.');
+        return;
+      }
+      await completeSuperAdminFirebaseLogin(uid, cleanEmail, 'password', adminPassword.trim());
+    } catch (err) {
+      setAdminError(mapFirebaseAuthError(err));
     } finally {
-      setIsGoogleBusy(false);
+      setIsAdminBusy(false);
     }
   };
 
-  const handleContinueWithEmail = (e: React.FormEvent) => {
-    e.preventDefault();
-    setDealerError(null);
-    const clean = dealerEmail.trim().toLowerCase();
-    if (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
-      setDealerError('Geçerli bir e-posta adresi girin.');
-      return;
+  const handleAdminGoogleSignIn = async () => {
+    setAdminError(null);
+    setAdminNotice(null);
+    setIsGoogleBusy(true);
+    try {
+      const result = await onGoogleSignIn(SUPER_ADMIN_EMAIL);
+      if (!result.ok) {
+        setAdminError(
+          result.error || 'Google doğrulama penceresi açılamadı. E-posta ve şifre ile giriş yapın.'
+        );
+        return;
+      }
+      const signedEmail = (result.email ?? '').trim().toLowerCase();
+      if (!isSuperAdminEmail(signedEmail)) {
+        await signOutUser().catch(() => undefined);
+        setAdminError('Bu Google hesabı baş yönetici yetkisine sahip değil.');
+        return;
+      }
+      const { auth } = await import('../firebase');
+      if (!auth.currentUser) {
+        setAdminError('Firebase oturumu başlatılamadı.');
+        return;
+      }
+      await completeSuperAdminFirebaseLogin(auth.currentUser.uid, signedEmail, 'google.com');
+    } catch (err) {
+      setAdminError(mapFirebaseAuthError(err));
+    } finally {
+      setIsGoogleBusy(false);
     }
-    setSavedGmails(rememberGmail(clean));
-    setDealerEmail(clean);
-    setDealerStep(2);
   };
 
   const handleDealerLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setDealerError(null);
     const cleanEmail = dealerEmail.trim().toLowerCase();
-    const cleanUser = dealerUsername.trim();
-    if (!cleanEmail) {
-      setDealerStep(1);
-      setDealerError('Önce bayi e-posta adresinizi girin.');
+    const cleanPassword = dealerPassword;
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setDealerError('Geçerli bir bayi e-posta adresi girin.');
       return;
     }
-    if (!cleanUser || !dealerPassword) {
-      setDealerError('Size tanımlanan kullanıcı adı ve şifreyi eksiksiz girin.');
+    if (isSuperAdminEmail(cleanEmail)) {
+      setDealerError('Bu ekran yalnızca yetkili bayi girişleri içindir.');
+      return;
+    }
+    if (!cleanPassword || cleanPassword.length < 4) {
+      setDealerError('Bayi şifrenizi eksiksiz girin.');
       return;
     }
 
     setIsDealerBusy(true);
     try {
-      const res = await loginDealer({
-        email: cleanEmail,
-        username: cleanUser,
-        password: dealerPassword,
-      });
+      // 1. Primary path: Real Firebase Authentication + Centralized Firestore dealers/{uid}
+      const cred = await signInWithEmailPassword(cleanEmail, cleanPassword);
+      const dealerProfile = await getDealerProfileByUid(cred.user.uid);
+      const accessCheck = canDealerAccessSystem(dealerProfile);
+      if (!accessCheck.allowed || !dealerProfile) {
+        await signOutUser().catch(() => undefined);
+        setDealerError(accessCheck.allowed ? 'Bayi profili doğrulanamadı.' : accessCheck.reason);
+        return;
+      }
+
+      // Check centralized device revocation before letting dealer in
+      const rawDeviceId = getOrCreateDeviceId();
+      const deviceCheck = await checkCentralDeviceRevoked(cred.user.uid, rawDeviceId);
+      if (deviceCheck.revoked) {
+        await signOutUser().catch(() => undefined);
+        await onSecurityEnforced(
+          'banned',
+          deviceCheck.reason || 'Bu cihazın erişimi baş yönetici tarafından iptal edilmiştir.'
+        );
+        return;
+      }
+
+      // Update lastLoginAt / lastActiveAt & register device centrally in Firestore
+      const clientInfo = collectClientDeviceInfo(cleanEmail);
+      await Promise.allSettled([
+        recordDealerActivity(cred.user.uid, { isLogin: true }),
+        upsertCentralDevice({
+          deviceId: rawDeviceId,
+          identityCode: buildDeviceIdentityCode(rawDeviceId),
+          dealerUid: cred.user.uid,
+          dealerId: dealerProfile.dealerId,
+          dealerName: dealerProfile.dealerName,
+          email: dealerProfile.email,
+          city: dealerProfile.city,
+          role: 'dealer',
+          platform: clientInfo.platform,
+          deviceModel: clientInfo.deviceModel,
+          osVersion: clientInfo.osVersion,
+          appVersion: clientInfo.appVersion,
+        }),
+      ]);
+
+      setSavedGmails(rememberGmail(dealerProfile.email));
       setDealerPassword('');
-      onDealerAuthenticated(res.token, res.dealer);
-    } catch (err) {
-      if (err instanceof DealerApiError) {
-        if (err.code === 'REMOTE_WIPED') {
-          await onSecurityEnforced('wiped', err.message);
+      onDealerAuthenticated(null, {
+        id: dealerProfile.uid,
+        uid: dealerProfile.uid,
+        dealerId: dealerProfile.dealerId,
+        dealerName: dealerProfile.dealerName,
+        city: dealerProfile.city,
+        email: dealerProfile.email,
+        phone: dealerProfile.phone,
+        username: dealerProfile.username,
+        status: dealerProfile.status === 'active' ? 'active' : 'locked',
+        mustChangePassword: dealerProfile.mustChangePassword,
+        authSource: 'firebase',
+      });
+    } catch (firebaseErr) {
+      // Optional legacy fallback for existing Express-only dealers created prior to Firebase Auth migration
+      const code =
+        typeof firebaseErr === 'object' && firebaseErr !== null && 'code' in firebaseErr
+          ? String((firebaseErr as { code?: unknown }).code ?? '')
+          : '';
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/wrong-password'
+      ) {
+        try {
+          const usernameGuess = cleanEmail.split('@')[0] || cleanEmail;
+          const legacyRes = await loginDealer({
+            email: cleanEmail,
+            username: usernameGuess,
+            password: cleanPassword,
+          });
+          setSavedGmails(rememberGmail(cleanEmail));
+          setDealerPassword('');
+          onDealerAuthenticated(legacyRes.token, {
+            ...legacyRes.dealer,
+            authSource: 'express',
+          });
           return;
-        }
-        if (err.code === 'DEVICE_BANNED') {
-          await onSecurityEnforced('banned', err.message);
-          return;
-        }
-        if (err.code === 'DEALER_LOCKED' || err.code === 'GLOBAL_LOCKED') {
-          await onSecurityEnforced('locked', err.message);
-          return;
+        } catch (legacyErr) {
+          if (legacyErr instanceof DealerApiError) {
+            if (legacyErr.code === 'REMOTE_WIPED') {
+              await onSecurityEnforced('wiped', legacyErr.message);
+              return;
+            }
+            if (legacyErr.code === 'DEVICE_BANNED') {
+              await onSecurityEnforced('banned', legacyErr.message);
+              return;
+            }
+            if (legacyErr.code === 'DEALER_LOCKED' || legacyErr.code === 'GLOBAL_LOCKED') {
+              await onSecurityEnforced('locked', legacyErr.message);
+              return;
+            }
+          }
         }
       }
-      setDealerError(
-        err instanceof Error ? err.message : 'Giriş yapılamadı. Bayi bilgilerinizi kontrol edin.'
-      );
+      setDealerError(mapFirebaseAuthError(firebaseErr));
     } finally {
       setIsDealerBusy(false);
     }
@@ -295,10 +427,9 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
       networkStatus.deviceStatus === 'banned' ||
       Boolean(networkStatus.deviceBanned));
 
-  // Filter out super admin email from dealer quick-select chips so it is never exposed on dealer screen
   const dealerSavedGmails = savedGmails.filter((mail) => !isSuperAdminEmail(mail));
 
-  // --- Permanent Remote APK Destruction or Device Ban Screen (no visible admin link) ---
+  // --- Permanent Remote APK Destruction or Device Ban Screen ---
   if ((isPermanentlyWiped || isPermanentlyBanned) && !hiddenAdminOpen) {
     return (
       <div className="min-h-dvh bg-[#F8FAFC] flex items-center justify-center px-4 py-10">
@@ -344,7 +475,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
 
   return (
     <div className="min-h-dvh bg-gradient-to-b from-[#EFF6FF] via-[#F8FAFC] to-[#F8FAFC] text-[#0F172A] flex flex-col justify-center px-4 pt-[max(2rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] sm:py-12">
-      <div className="w-full max-w-[440px] mx-auto space-y-6">
+      <div className="w-full max-w-[430px] mx-auto space-y-6">
         {/* Clean Centered Brand Logo (9 consecutive taps silently opens hidden Super Admin gate) */}
         <header className="flex flex-col items-center text-center">
           <button
@@ -356,11 +487,11 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
           >
             <CaddeGsmLogo size="lg" />
           </button>
-          <h1 className="mt-5 text-[25px] sm:text-[28px] font-extrabold tracking-[-0.02em] text-[#0F172A] leading-tight">
+          <h1 className="mt-5 text-[26px] sm:text-[29px] font-extrabold tracking-[-0.02em] text-[#0F172A] leading-tight">
             CADDE GSM
           </h1>
           <p className="mt-1 text-xs sm:text-sm font-medium text-slate-500">
-            {hiddenAdminOpen ? 'Baş Yönetici Güvenli Erişimi' : 'Yetkili Bayi Giriş Portalı'}
+            {hiddenAdminOpen ? 'Baş Yönetici Güvenli Doğrulama' : 'Yetkili Bayi Girişi'}
           </p>
         </header>
 
@@ -409,18 +540,16 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
               ============================================================ */
               <div className="space-y-4" data-testid="hidden-super-admin-panel">
                 <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-                  <div className="flex items-center gap-2">
-                    <span className="w-8 h-8 rounded-xl bg-blue-950 text-white inline-flex items-center justify-center shrink-0">
+                  <div className="flex items-center gap-2.5">
+                    <span className="w-9 h-9 rounded-xl bg-blue-950 text-white inline-flex items-center justify-center shrink-0">
                       <Shield className="w-4 h-4" />
                     </span>
                     <div>
                       <h2 className="text-sm font-extrabold text-slate-900">
-                        {networkStatus.adminConfigured
-                          ? 'Baş Yönetici Girişi'
-                          : 'Baş Yönetici İlk Kurulum'}
+                        Baş Yönetici Girişi
                       </h2>
                       <p className="text-[11px] text-slate-500">
-                        Tek yetkili merkezi yönetim doğrulaması
+                        Firebase Authentication ile korumalı merkezi erişim
                       </p>
                     </div>
                   </div>
@@ -443,133 +572,97 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                   </div>
                 )}
 
-                {!isAndroidApk && (
-                  <button
-                    type="button"
-                    disabled={isGoogleBusy}
-                    onClick={() => void handleConnectGmail(SUPER_ADMIN_EMAIL, 'admin')}
-                    className="w-full min-h-[42px] px-4 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 active:scale-[0.99] transition inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                {adminNotice && (
+                  <div
+                    role="status"
+                    className="rounded-xl bg-blue-50 border border-blue-200 px-3.5 py-3 text-xs font-medium text-blue-900 space-y-2.5"
                   >
-                    <Cloud className="w-4 h-4 shrink-0" />
-                    {isSuperAdminEmail(googleUser?.email)
-                      ? `Firebase Google Doğrulandı: ${googleUser?.email}`
-                      : isGoogleBusy
-                        ? 'Google Hesabına Bağlanıyor...'
-                        : 'Firebase Google Hesabı ile Doğrula'}
-                  </button>
+                    <p className="leading-relaxed">{adminNotice}</p>
+                    {adminVerifyPending && (
+                      <button
+                        type="button"
+                        disabled={isAdminBusy}
+                        onClick={() => void handleCheckAdminVerification()}
+                        className="w-full min-h-[38px] rounded-xl bg-blue-700 text-white text-xs font-bold hover:bg-blue-800 transition inline-flex items-center justify-center gap-1.5"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isAdminBusy ? 'animate-spin' : ''}`} />
+                        Doğrulamayı Kontrol Et ve Giriş Yap
+                      </button>
+                    )}
+                  </div>
                 )}
 
-                {!networkStatus.adminConfigured ? (
-                  <form onSubmit={handleAdminSetup} className="space-y-3.5" noValidate>
-                    <div>
-                      <label
-                        htmlFor="entry-admin-email"
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Baş Yönetici E-posta
-                      </label>
-                      <div className="relative">
-                        <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          id="entry-admin-email"
-                          type="email"
-                          autoComplete="email"
-                          value={adminEmail}
-                          onChange={(e) => setAdminEmail(e.target.value)}
-                          placeholder="E-posta adresiniz"
-                          className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                        />
-                      </div>
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="entry-admin-setup"
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Baş Yönetici Şifresi
-                      </label>
-                      <input
-                        id="entry-admin-setup"
-                        type="password"
-                        autoComplete="new-password"
-                        value={adminPasscode}
-                        onChange={(e) => setAdminPasscode(e.target.value)}
-                        placeholder="Yeni şifrenizi belirleyin"
-                        className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="entry-admin-confirm"
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Şifre Tekrarı
-                      </label>
-                      <input
-                        id="entry-admin-confirm"
-                        type="password"
-                        autoComplete="new-password"
-                        value={adminConfirmPasscode}
-                        onChange={(e) => setAdminConfirmPasscode(e.target.value)}
-                        placeholder="Şifreyi tekrar girin"
-                        className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={isAdminBusy}
-                      className="w-full min-h-[46px] rounded-xl bg-blue-950 text-white text-sm font-bold hover:bg-slate-900 active:scale-[0.99] transition disabled:opacity-50"
+                <form onSubmit={handleAdminEmailPasswordLogin} className="space-y-3.5" noValidate>
+                  <div>
+                    <label
+                      htmlFor="entry-admin-email"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
                     >
-                      {isAdminBusy ? 'Kaydediliyor...' : 'Baş Yönetici Hesabını Oluştur'}
-                    </button>
-                  </form>
-                ) : (
-                  <form onSubmit={handleAdminLogin} className="space-y-3.5" noValidate>
-                    <div>
-                      <label
-                        htmlFor="entry-admin-email"
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Baş Yönetici E-posta
-                      </label>
-                      <div className="relative">
-                        <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          id="entry-admin-email"
-                          type="email"
-                          autoComplete="email"
-                          value={adminEmail}
-                          onChange={(e) => setAdminEmail(e.target.value)}
-                          placeholder="E-posta adresiniz"
-                          className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                        />
-                      </div>
+                      Baş Yönetici E-posta
+                    </label>
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="entry-admin-email"
+                        type="email"
+                        autoComplete="email"
+                        value={adminEmail}
+                        onChange={(e) => setAdminEmail(e.target.value)}
+                        placeholder="E-posta adresiniz"
+                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                      />
                     </div>
-                    <div>
-                      <label
-                        htmlFor="entry-admin-pin"
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Şifre
-                      </label>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="entry-admin-pin"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Şifre
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         id="entry-admin-pin"
                         type="password"
                         autoComplete="current-password"
-                        value={adminPasscode}
-                        onChange={(e) => setAdminPasscode(e.target.value)}
+                        value={adminPassword}
+                        onChange={(e) => setAdminPassword(e.target.value)}
                         placeholder="Şifrenizi girin"
-                        className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
                       />
                     </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={isAdminBusy}
+                    className="w-full min-h-[46px] rounded-xl bg-blue-950 text-white text-sm font-bold hover:bg-slate-900 active:scale-[0.99] transition disabled:opacity-50"
+                  >
+                    {isAdminBusy ? 'Firebase ile Doğrulanıyor...' : 'Baş Yönetici Girişi Yap'}
+                  </button>
+                </form>
+
+                {!isAndroidApk && (
+                  <>
+                    <div className="relative flex items-center justify-center">
+                      <span className="h-px w-full bg-slate-200" aria-hidden="true" />
+                      <span className="bg-white px-3 text-[11px] font-semibold text-slate-400">
+                        veya
+                      </span>
+                      <span className="h-px w-full bg-slate-200" aria-hidden="true" />
+                    </div>
                     <button
-                      type="submit"
-                      disabled={isAdminBusy}
-                      className="w-full min-h-[46px] rounded-xl bg-blue-950 text-white text-sm font-bold hover:bg-slate-900 active:scale-[0.99] transition disabled:opacity-50"
+                      type="button"
+                      disabled={isGoogleBusy}
+                      onClick={() => void handleAdminGoogleSignIn()}
+                      className="w-full min-h-[42px] px-4 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 active:scale-[0.99] transition inline-flex items-center justify-center gap-2 disabled:opacity-60"
                     >
-                      {isAdminBusy ? 'Doğrulanıyor...' : 'Baş Yönetici Girişi Yap'}
+                      <Cloud className="w-4 h-4 shrink-0" />
+                      {isGoogleBusy
+                        ? 'Google Hesabı Doğrulanıyor...'
+                        : 'Google Hesabı ile Baş Yönetici Girişi'}
                     </button>
-                  </form>
+                  </>
                 )}
               </div>
             ) : (
@@ -580,7 +673,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                 <div className="text-center pb-1">
                   <h2 className="text-lg font-extrabold text-slate-900">Bayi Girişi</h2>
                   <p className="mt-1 text-xs text-slate-500">
-                    Size tanımlanan bayi hesap bilgileri ile güvenli giriş yapın
+                    Size tanımlanan bayi e-posta ve şifre bilgileri ile giriş yapın
                   </p>
                 </div>
 
@@ -597,43 +690,6 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                   </div>
                 )}
 
-                {/* 2-Step Corporate Blue Indicator */}
-                <div className="flex items-center gap-2 text-xs font-bold">
-                  <span
-                    className={`inline-flex items-center gap-1.5 ${
-                      dealerStep === 1 ? 'text-blue-700' : 'text-slate-500'
-                    }`}
-                  >
-                    <span
-                      className={`w-5 h-5 rounded-full inline-flex items-center justify-center text-[11px] ${
-                        dealerStep === 1
-                          ? 'bg-blue-700 text-white'
-                          : 'bg-blue-100 text-blue-800'
-                      }`}
-                    >
-                      1
-                    </span>
-                    Bayi E-posta
-                  </span>
-                  <span className="h-px flex-1 bg-slate-200" aria-hidden="true" />
-                  <span
-                    className={`inline-flex items-center gap-1.5 ${
-                      dealerStep === 2 ? 'text-blue-700' : 'text-slate-400'
-                    }`}
-                  >
-                    <span
-                      className={`w-5 h-5 rounded-full inline-flex items-center justify-center text-[11px] ${
-                        dealerStep === 2
-                          ? 'bg-blue-700 text-white'
-                          : 'bg-slate-200 text-slate-500'
-                      }`}
-                    >
-                      2
-                    </span>
-                    Kullanıcı Adı &amp; Şifre
-                  </span>
-                </div>
-
                 {dealerError && (
                   <div
                     role="alert"
@@ -643,151 +699,59 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                   </div>
                 )}
 
-                {dealerStep === 1 ? (
-                  <div className="space-y-3.5">
-                    {!isAndroidApk && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={isGoogleBusy}
-                          onClick={() => void handleConnectGmail(dealerEmail, 'dealer')}
-                          className="w-full min-h-[46px] px-4 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 active:scale-[0.99] transition inline-flex items-center justify-center gap-2 disabled:opacity-60"
-                        >
-                          <Cloud className="w-4 h-4 shrink-0" />
-                          {isGoogleBusy
-                            ? 'Google Hesabına Bağlanıyor...'
-                            : 'Google (Gmail) ile Otomatik Doldur'}
-                        </button>
-
-                        <div className="relative flex items-center justify-center">
-                          <span className="h-px w-full bg-slate-200" aria-hidden="true" />
-                          <span className="bg-white px-3 text-[11px] font-semibold text-slate-400 whitespace-nowrap">
-                            veya bayi e-postanızı yazın
-                          </span>
-                          <span className="h-px w-full bg-slate-200" aria-hidden="true" />
-                        </div>
-                      </>
-                    )}
-
-                    {dealerSavedGmails.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {dealerSavedGmails.map((saved) => (
-                          <button
-                            key={saved}
-                            type="button"
-                            onClick={() => {
-                              setDealerEmail(saved);
-                              setDealerError(null);
-                            }}
-                            className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition ${
-                              dealerEmail.trim().toLowerCase() === saved
-                                ? 'bg-blue-700 text-white border-blue-700'
-                                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                            }`}
-                          >
-                            {saved}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    <form onSubmit={handleContinueWithEmail} className="space-y-3" noValidate>
-                      <div>
-                        <label
-                          htmlFor="entry-dealer-email"
-                          className="block text-xs font-semibold text-slate-700 mb-1"
-                        >
-                          Bayi E-posta / Gmail Adresi
-                        </label>
-                        <div className="relative">
-                          <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            id="entry-dealer-email"
-                            type="email"
-                            autoComplete="email"
-                            value={dealerEmail}
-                            onChange={(e) => setDealerEmail(e.target.value)}
-                            placeholder="bayiniz@gmail.com"
-                            className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                          />
-                        </div>
-                      </div>
+                {dealerSavedGmails.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {dealerSavedGmails.map((saved) => (
                       <button
-                        type="submit"
-                        className="w-full min-h-[46px] rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 active:scale-[0.99] transition inline-flex items-center justify-center gap-2 shadow-xs"
-                      >
-                        <span>Devam Et</span>
-                        <ArrowRight className="w-4 h-4" />
-                      </button>
-                    </form>
-                  </div>
-                ) : (
-                  <form onSubmit={handleDealerLogin} className="space-y-3.5" noValidate>
-                    {/* Active Dealer Email summary */}
-                    <div className="rounded-xl bg-blue-50/90 border border-blue-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0 flex items-center gap-2 text-blue-950 font-semibold">
-                        <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
-                        <div className="min-w-0">
-                          <div className="truncate">{dealerEmail}</div>
-                          <div className="text-[11px] font-medium text-blue-700">
-                            {isCloudVerified &&
-                            googleUser?.email?.trim().toLowerCase() === dealerEmail.trim().toLowerCase()
-                              ? 'Kişisel Bulut Senkronizasyonu Hazır'
-                              : 'Verileriniz yalnızca bu bayi hesabına özel saklanır'}
-                          </div>
-                        </div>
-                      </div>
-                      <button
+                        key={saved}
                         type="button"
                         onClick={() => {
-                          setDealerStep(1);
+                          setDealerEmail(saved);
                           setDealerError(null);
                         }}
-                        className="text-[11px] font-bold text-blue-800 hover:underline shrink-0 inline-flex items-center gap-0.5"
+                        className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition ${
+                          dealerEmail.trim().toLowerCase() === saved
+                            ? 'bg-blue-700 text-white border-blue-700'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
                       >
-                        <ArrowLeft className="w-3 h-3" />
-                        Değiştir
+                        {saved}
                       </button>
-                    </div>
+                    ))}
+                  </div>
+                )}
 
-                    {!isAndroidApk &&
-                      googleUser?.email?.trim().toLowerCase() !== dealerEmail.trim().toLowerCase() && (
-                        <button
-                          type="button"
-                          disabled={isGoogleBusy}
-                          onClick={() => void handleConnectGmail(dealerEmail, 'dealer')}
-                          className="w-full min-h-[40px] px-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 transition inline-flex items-center justify-center gap-1.5"
-                        >
-                          <Cloud className="w-3.5 h-3.5" />
-                          {dealerEmail} ile Google Bulutu Bağla
-                        </button>
-                      )}
-
-                    <div>
-                      <label
-                        htmlFor="entry-dealer-username"
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Kullanıcı Adı
-                      </label>
+                <form onSubmit={handleDealerLogin} className="space-y-3.5" noValidate>
+                  <div>
+                    <label
+                      htmlFor="entry-dealer-email"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Bayi E-posta Adresi
+                    </label>
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
-                        id="entry-dealer-username"
-                        type="text"
-                        autoComplete="username"
-                        value={dealerUsername}
-                        onChange={(e) => setDealerUsername(e.target.value)}
-                        placeholder="Bayi kullanıcı adınız"
-                        className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                        id="entry-dealer-email"
+                        type="email"
+                        autoComplete="email"
+                        value={dealerEmail}
+                        onChange={(e) => setDealerEmail(e.target.value)}
+                        placeholder="bayiniz@gmail.com"
+                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                       />
                     </div>
+                  </div>
 
-                    <div>
-                      <label
-                        htmlFor="entry-dealer-password"
-                        className="block text-xs font-semibold text-slate-700 mb-1"
-                      >
-                        Şifre
-                      </label>
+                  <div>
+                    <label
+                      htmlFor="entry-dealer-password"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Şifre
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         id="entry-dealer-password"
                         type="password"
@@ -795,19 +759,19 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
                         value={dealerPassword}
                         onChange={(e) => setDealerPassword(e.target.value)}
                         placeholder="Bayi şifreniz"
-                        className="w-full min-h-[46px] px-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                       />
                     </div>
+                  </div>
 
-                    <button
-                      type="submit"
-                      disabled={isDealerBusy || networkStatus.globalLock}
-                      className="w-full min-h-[46px] rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 active:scale-[0.99] transition disabled:opacity-50 shadow-xs"
-                    >
-                      {isDealerBusy ? 'Doğrulanıyor...' : 'Bayi Girişi Yap'}
-                    </button>
-                  </form>
-                )}
+                  <button
+                    type="submit"
+                    disabled={isDealerBusy || networkStatus.globalLock}
+                    className="w-full min-h-[46px] rounded-xl bg-blue-700 text-white text-sm font-bold hover:bg-blue-800 active:scale-[0.99] transition disabled:opacity-50 shadow-xs"
+                  >
+                    {isDealerBusy ? 'Doğrulanıyor...' : 'Bayi Girişi Yap'}
+                  </button>
+                </form>
               </div>
             )}
           </div>

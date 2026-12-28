@@ -96,11 +96,16 @@ export interface NetworkSecuritySettings {
 
 export interface DealerSessionProfile {
   id: string;
+  uid?: string;
+  dealerId?: string;
   dealerName: string;
+  city?: string;
   email: string;
   phone: string;
   username: string;
   status: DealerStatus;
+  mustChangePassword?: boolean;
+  authSource?: 'firebase' | 'express';
 }
 
 export interface NetworkStatusSummary {

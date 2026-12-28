@@ -1,23 +1,24 @@
-# Cadde GSM Security Specification (Phase 0)
+# Cadde GSM Multi-Dealer Security Specification
 
-## Data Invariants
-1. **Strict Ownership**: Every document in `repairs`, `accessories`, `devices`, `shared_devices`, `credits`, and `cash_entries` MUST have an immutable `ownerId` matching `request.auth.uid` with a verified email (`request.auth.token.email_verified == true`).
-2. **No Blanket Reads / PII Isolation**: Customer phone numbers and financial ledgers are strictly readable (`get` and `list`) only by the owning verified user (`resource.data.ownerId == request.auth.uid`).
-3. **Strict Schema & Volumetric Bounds**: All strings enforce explicit `.size()` min/max bounds matching `firebase-blueprint.json`; all prices/amounts/stocks are non-negative numbers within sane upper limits; no unknown shadow keys are accepted (`hasOnly`).
-4. **Temporal Integrity**: `createdAt` and `updatedAt` MUST equal `request.time` on creation; `createdAt` is immutable and `updatedAt` MUST equal `request.time` on update.
-5. **Terminal State Locking**: Once a repair reaches `Teslim Edildi`, a device or shared device reaches `Satıldı`, or a credit record reaches `Kapandı`, no subsequent updates are allowed.
-6. **Path ID Hardening**: All single-document operations (`get`, `create`, `update`, `delete`) validate document IDs against `^[a-zA-Z0-9_\-]+$` with length <= 128.
+## 1. Data Invariants
+1. Only `cyberufi@gmail.com` (verified or persisted in `system_admins/{uid}`) holds `super_admin` privileges. No other user can read/write `system_admins`, create/delete `dealers`, read `audit_logs`, or inspect another dealer's shop records.
+2. Dealers CANNOT self-register (`dealers/{uid}` creation is strictly `isSuperAdmin()`).
+3. Dealers CANNOT modify their own `role`, `dealerId`, `status`, `statusReason`, `email`, or `createdBy`.
+4. Frozen (`status == 'frozen'`) or deleted (`status == 'deleted'`) dealers immediately lose ALL Firestore read/write access across every collection (`isActiveDealer()` enforces `status == 'active'`).
+5. Every shop record (`repairs`, `accessories`, `devices`, `credits`, `cash_entries`) is strictly isolated by `ownerId == request.auth.uid` for active dealers; `ownerId` and `dealerId` are immutable after creation.
+6. `audit_logs` are append-only by `isSuperAdmin()` and strictly immutable (`allow update, delete: if false`).
+7. All document IDs are validated with `isValidId()` and all string fields enforce `.size()` bounds.
 
-## The Dirty Dozen Adversarial Payloads
-1. **Identity Spoofing on Create**: `repairs/r1` with `ownerId: "victim_uid"` sent by `attacker_uid` -> MUST be `PERMISSION_DENIED`.
-2. **Unverified Email Write**: Valid repair payload sent when `email_verified: false` -> MUST be `PERMISSION_DENIED`.
-3. **Shadow Field Injection (Create)**: `repairs/r2` containing an extra undeclared field `isAdmin: true` -> MUST be `PERMISSION_DENIED`.
-4. **Shadow Field Injection (Update)**: Updating `repairs/r1` with `affectedKeys` including `isVerified: true` -> MUST be `PERMISSION_DENIED`.
-5. **Owner Hijack on Update**: Updating `repairs/r1` to change `ownerId` to another UID -> MUST be `PERMISSION_DENIED`.
-6. **Terminal State Mutation (Repair)**: Updating a repair whose existing `status == "Teslim Edildi"` -> MUST be `PERMISSION_DENIED`.
-7. **Terminal State Mutation (Veresiye)**: Updating a credit record whose existing `status == "Kapandı"` -> MUST be `PERMISSION_DENIED`.
-8. **Value Poisoning / Oversized String**: Sending `customerName` with 500 characters (> 100 max) -> MUST be `PERMISSION_DENIED`.
-9. **Negative Financial Amount**: Creating a `cash_entries` document with `amount: -500` or `credits` with `paidAmount > totalAmount` -> MUST be `PERMISSION_DENIED`.
-10. **Forged Client Timestamp**: Creating a document with a backdated `createdAt` instead of `request.time` -> MUST be `PERMISSION_DENIED`.
-11. **Path ID Poisoning**: Creating a document with ID containing spaces/symbols or > 128 chars -> MUST be `PERMISSION_DENIED`.
-12. **Cross-Tenant PII Read / Blanket List**: Authenticated user B attempting `get` or unscoped `list` on user A's `repairs` or `credits` -> MUST be `PERMISSION_DENIED`.
+## 2. The "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
+1. **Self-Admin Escalation**: Dealer writes `/system_admins/{dealerUid}` with `role: "super_admin"`.
+2. **Self-Dealer Registration**: Unlisted signed-in user creates `/dealers/{uid}` with `role: "dealer", status: "active"`.
+3. **Dealer Role/Status Tampering**: Frozen dealer updates `/dealers/{ownUid}` to set `status: "active"`.
+4. **Dealer ID Tampering**: Active dealer updates `/dealers/{ownUid}` to change `dealerId` or `email`.
+5. **Cross-Dealer Read**: Active Dealer A reads `/repairs/{dealerBRepairId}` where `ownerId == dealerBUid`.
+6. **Cross-Dealer List Scraping**: Active Dealer A queries `/repairs` without matching `ownerId == dealerAUid`.
+7. **Cross-Dealer Owner Spoofing**: Active Dealer A creates `/repairs/rep_1` with `ownerId: dealerBUid`.
+8. **Frozen Dealer Write**: Frozen dealer attempts to create `/repairs/rep_2` with own `ownerId`.
+9. **Shadow Field Injection**: Active dealer creates `/repairs/rep_3` with extra ghost field `isAdmin: true`.
+10. **Device Revocation Bypass**: Revoked device updates `/registered_devices/{deviceId}` to set `status: "active"`.
+11. **Audit Log Tampering**: Any user (even admin) attempts to update or delete `/audit_logs/{logId}`.
+12. **Unverified Admin Email Spoof**: User with `email: "cyberufi@gmail.com"` and `email_verified: false` (not in `system_admins`) attempts to read `/dealers`.

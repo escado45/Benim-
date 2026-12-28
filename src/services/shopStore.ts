@@ -247,7 +247,7 @@ export function subscribeToFirestoreShopData(
 export async function createRepairInFirestore(ticket: RepairTicket): Promise<void> {
   const path = `repairs/${ticket.id}`;
   try {
-    await setDoc(doc(db, 'repairs', ticket.id), {
+    const payload: Record<string, unknown> = {
       ownerId: ticket.ownerId,
       customerName: ticket.customerName,
       phone: ticket.phone,
@@ -263,7 +263,9 @@ export async function createRepairInFirestore(ticket: RepairTicket): Promise<voi
       deliveredAt: ticket.deliveredAt ?? '',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (ticket.dealerId) payload.dealerId = ticket.dealerId.slice(0, 40);
+    await setDoc(doc(db, 'repairs', ticket.id), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -317,7 +319,7 @@ export async function updateRepairStatusInFirestore(
 export async function createAccessoryInFirestore(item: AccessoryItem): Promise<void> {
   const path = `accessories/${item.id}`;
   try {
-    await setDoc(doc(db, 'accessories', item.id), {
+    const payload: Record<string, unknown> = {
       ownerId: item.ownerId,
       name: item.name,
       category: item.category,
@@ -329,7 +331,9 @@ export async function createAccessoryInFirestore(item: AccessoryItem): Promise<v
       visualNotes: item.visualNotes ?? '',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (item.dealerId) payload.dealerId = item.dealerId.slice(0, 40);
+    await setDoc(doc(db, 'accessories', item.id), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -350,7 +354,7 @@ export async function updateAccessoryStockInFirestore(id: string, stock: number)
 export async function createDeviceInFirestore(item: DeviceItem): Promise<void> {
   const path = `devices/${item.id}`;
   try {
-    await setDoc(doc(db, 'devices', item.id), {
+    const payload: Record<string, unknown> = {
       ownerId: item.ownerId,
       brandModel: item.brandModel,
       specs: item.specs,
@@ -361,7 +365,9 @@ export async function createDeviceInFirestore(item: DeviceItem): Promise<void> {
       status: item.status,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (item.dealerId) payload.dealerId = item.dealerId.slice(0, 40);
+    await setDoc(doc(db, 'devices', item.id), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -420,7 +426,7 @@ export async function updateSharedDeviceStatusInFirestore(
 export async function createCreditInFirestore(record: CreditRecord): Promise<void> {
   const path = `credits/${record.id}`;
   try {
-    await setDoc(doc(db, 'credits', record.id), {
+    const payload: Record<string, unknown> = {
       ownerId: record.ownerId,
       customerName: record.customerName,
       phone: record.phone,
@@ -431,7 +437,9 @@ export async function createCreditInFirestore(record: CreditRecord): Promise<voi
       status: record.status,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (record.dealerId) payload.dealerId = record.dealerId.slice(0, 40);
+    await setDoc(doc(db, 'credits', record.id), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -475,7 +483,7 @@ export async function updateCreditPaymentInFirestore(
 export async function createCashEntryInFirestore(entry: CashEntry): Promise<void> {
   const path = `cash_entries/${entry.id}`;
   try {
-    await setDoc(doc(db, 'cash_entries', entry.id), {
+    const payload: Record<string, unknown> = {
       ownerId: entry.ownerId,
       type: entry.type,
       category: entry.category,
@@ -484,7 +492,9 @@ export async function createCashEntryInFirestore(entry: CashEntry): Promise<void
       paymentMethod: entry.paymentMethod,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (entry.dealerId) payload.dealerId = entry.dealerId.slice(0, 40);
+    await setDoc(doc(db, 'cash_entries', entry.id), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }

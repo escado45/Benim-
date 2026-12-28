@@ -19,6 +19,7 @@ export type WarrantyMonths = 0 | 1 | 3 | 6 | 9;
 export interface RepairTicket {
   id: string;
   ownerId: string;
+  dealerId?: string;
   customerName: string;
   phone: string;
   deviceModel: string;
@@ -45,6 +46,7 @@ export type AccessoryCategory =
 export interface AccessoryItem {
   id: string;
   ownerId: string;
+  dealerId?: string;
   name: string;
   category: AccessoryCategory;
   costPrice: number;
@@ -63,6 +65,7 @@ export type DeviceStatus = 'Stokta' | 'Rezerve' | 'Satıldı';
 export interface DeviceItem {
   id: string;
   ownerId: string;
+  dealerId?: string;
   brandModel: string;
   specs: string;
   condition: DeviceCondition;
@@ -79,6 +82,7 @@ export type SharedDeviceStatus = 'Müsait' | 'Opsiyonlandı' | 'Satıldı';
 export interface SharedDevice {
   id: string;
   ownerId: string;
+  dealerId?: string;
   dealerName: string;
   brandModel: string;
   specs: string;
@@ -95,6 +99,7 @@ export type CreditStatus = 'Açık' | 'Kısmi' | 'Kapandı';
 export interface CreditRecord {
   id: string;
   ownerId: string;
+  dealerId?: string;
   customerName: string;
   phone: string;
   description: string;
@@ -120,6 +125,7 @@ export type PaymentMethod = 'Nakit' | 'Kart / POS' | 'Havale / EFT';
 export interface CashEntry {
   id: string;
   ownerId: string;
+  dealerId?: string;
   type: CashType;
   category: CashCategory;
   description: string;

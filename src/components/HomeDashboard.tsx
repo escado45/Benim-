@@ -5,7 +5,9 @@ import {
   Cloud,
   Download,
   Headphones,
+  KeyRound,
   LogOut,
+  MapPin,
   ShieldCheck,
   Smartphone,
   Upload,
@@ -15,7 +17,6 @@ import {
 import type { User } from 'firebase/auth';
 import { CaddeGsmLogo } from './CaddeGsmLogo';
 import { usePWAInstall } from '../hooks/usePWAInstall';
-import { isAndroidNativeApk } from '../utils/runtimeEnv';
 import type {
   DealerSessionProfile,
   DeviceRestrictionPolicy,
@@ -36,10 +37,12 @@ interface HomeDashboardProps {
   user: User | null;
   isCloudVerified: boolean;
   isLiveSynced: boolean;
+  lastSyncedAt?: string | null;
   onGoogleSignIn: () => void;
   onSignOutGoogle: () => void;
   onExportBackup: () => void;
   onImportBackup: (file: File) => Promise<void>;
+  onOpenPasswordChange: () => void;
   onLogoutSession: () => void;
 }
 
@@ -105,8 +108,6 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onSelectModule,
   sessionRole,
   boundEmail,
-  syncStatus,
-  mismatchedGoogleEmail,
   dealerProfile,
   deviceCount = 0,
   onlineDeviceCount = 0,
@@ -114,16 +115,19 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   user,
   isCloudVerified,
   isLiveSynced,
-  onGoogleSignIn,
-  onSignOutGoogle,
+  lastSyncedAt,
   onExportBackup,
   onImportBackup,
+  onOpenPasswordChange,
   onLogoutSession,
 }) => {
-  const isAndroidApk = isAndroidNativeApk();
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+
+  const hasPasswordProvider = Boolean(
+    user?.providerData?.some((p) => p.providerId === 'password')
+  );
 
   const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -142,13 +146,13 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </h1>
       </section>
 
-      {/* Admin Direct Full-Authority Device Identity & Security Control Center */}
+      {/* Super Admin Full-Authority Control Center Entry */}
       {sessionRole === 'admin' && (
-        <section aria-label="Yönetici Cihaz ve Güvenlik Paneli" className="mt-6 space-y-3">
+        <section aria-label="Baş Yönetici Kontrol Merkezi" className="mt-6 space-y-3">
           <button
             type="button"
             onClick={() => onSelectModule('admin-panel')}
-            className="w-full rounded-2xl bg-slate-900 text-white px-4 sm:px-5 py-4 flex items-center justify-between gap-3 hover:bg-slate-800 active:scale-[0.99] transition shadow-sm text-left"
+            className="w-full rounded-2xl bg-blue-950 text-white px-4 sm:px-5 py-4 flex items-center justify-between gap-3 hover:bg-slate-900 active:scale-[0.99] transition shadow-sm text-left"
           >
             <div className="flex items-center gap-3.5 min-w-0">
               <span className="w-11 h-11 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
@@ -156,7 +160,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
               </span>
               <div className="min-w-0">
                 <div className="text-sm sm:text-base font-extrabold truncate flex items-center gap-2">
-                  <span>Yönetici Cihaz &amp; Güvenlik Merkezi</span>
+                  <span>Baş Yönetici Kontrol Paneli</span>
                   {deviceCount > 0 && (
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-emerald-500/20 text-emerald-300 tabular-nums">
                       {onlineDeviceCount > 0 ? `${onlineDeviceCount} Çevrimiçi · ` : ''}
@@ -164,81 +168,99 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="text-xs text-slate-300 truncate">
-                  Bağlı APK kimlikleri · Kısıtla · Sistemden at · Banla · Uzaktan APK imha
+                <div className="text-xs text-blue-200 truncate">
+                  Bayi oluştur &amp; yönet · Şehir filtresi · Bayi kayıtları · Cihaz takibi · Yedekleme &amp; Günlük
                 </div>
               </div>
             </div>
-            <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
+            <ChevronRight className="w-5 h-5 text-blue-300 shrink-0" />
           </button>
 
           {boundEmail && (
-            <div className="rounded-2xl bg-white border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="rounded-2xl bg-white border border-blue-100 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="text-xs font-extrabold text-slate-900 truncate">
-                  Yönetici Özel Alanı · {boundEmail}
+                  Baş Yönetici · {boundEmail}
                 </div>
                 <div className="text-[11px] text-slate-500">
-                  Verileriniz yalnızca kendi Gmail hesabınıza özel olarak eşitlenir
+                  Otomatik Bulut Yedekleme Aktif
+                  {lastSyncedAt
+                    ? ` · Son eşitleme: ${new Date(lastSyncedAt).toLocaleTimeString('tr-TR', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}`
+                    : ''}
                 </div>
               </div>
-              {isLiveSynced || syncStatus === 'synced' || isAndroidApk ? (
+              <div className="flex items-center gap-2">
+                {hasPasswordProvider && (
+                  <button
+                    type="button"
+                    onClick={onOpenPasswordChange}
+                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-xl bg-slate-100 text-slate-800 text-xs font-bold hover:bg-slate-200 transition"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Şifre Değiştir
+                  </button>
+                )}
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 whitespace-nowrap">
                   <Cloud className="w-4 h-4 shrink-0" />
-                  Anlık Gmail Senkronu Aktif
+                  Bulut Aktif
                 </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onGoogleSignIn}
-                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-xl bg-blue-700 text-white text-xs font-bold hover:bg-blue-800 transition whitespace-nowrap"
-                >
-                  <Cloud className="w-3.5 h-3.5" />
-                  {syncStatus === 'email-mismatch'
-                    ? 'Doğru Yönetici Gmail ile Bağlan'
-                    : 'Yönetici Gmail Senkronunu Aç'}
-                </button>
-              )}
+              </div>
             </div>
           )}
         </section>
       )}
 
-      {/* Dealer Active Session & Isolated Per-Dealer Gmail Sync Strip */}
+      {/* Dealer Active Session & Isolated Per-Dealer Cloud Sync Strip */}
       {sessionRole === 'dealer' && dealerProfile && (
         <section
           aria-label="Bayi Oturum Bilgisi"
-          className="mt-6 rounded-2xl bg-white border border-emerald-200 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+          className="mt-6 rounded-2xl bg-white border border-blue-200 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="min-w-0">
-            <div className="text-sm font-extrabold text-slate-900 truncate">
-              {dealerProfile.dealerName}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-extrabold text-slate-900 truncate">
+                {dealerProfile.dealerName}
+              </span>
+              {dealerProfile.dealerId && (
+                <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-blue-50 text-blue-800 border border-blue-200">
+                  {dealerProfile.dealerId}
+                </span>
+              )}
+              {dealerProfile.city && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600">
+                  <MapPin className="w-3 h-3 text-blue-600" />
+                  {dealerProfile.city}
+                </span>
+              )}
             </div>
-            <div className="text-xs text-slate-500 truncate">
-              {dealerProfile.email} · @{dealerProfile.username} · Kişisel İzole Alan
+            <div className="mt-0.5 text-xs text-slate-500 truncate">
+              {dealerProfile.email} · Kişisel İzole Bayi Alanı
             </div>
           </div>
-          {isLiveSynced || syncStatus === 'synced' || isAndroidApk ? (
+
+          <div className="flex items-center gap-2 flex-wrap">
+            {hasPasswordProvider && (
+              <button
+                type="button"
+                onClick={onOpenPasswordChange}
+                className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold hover:bg-blue-100 transition whitespace-nowrap"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                Şifre Değiştir
+              </button>
+            )}
             <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 whitespace-nowrap">
               <Cloud className="w-4 h-4 shrink-0" />
-              Anlık Gmail Senkronu Aktif
+              {isCloudVerified || isLiveSynced ? 'Otomatik Bulut Aktif' : 'Yerel Koruma Aktif'}
             </span>
-          ) : (
-            <button
-              type="button"
-              onClick={onGoogleSignIn}
-              className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl bg-blue-700 text-white text-xs font-bold hover:bg-blue-800 transition whitespace-nowrap"
-            >
-              <Cloud className="w-3.5 h-3.5" />
-              {syncStatus === 'email-mismatch'
-                ? 'Kendi Bayi Gmail Hesabınızla Bağlanın'
-                : 'Gmail Bulut Senkronizasyonunu Aç'}
-            </button>
-          )}
+          </div>
         </section>
       )}
 
-      {/* 5 Core Module Cards */}
+      {/* 5 Core Module Cards (Ortak Bayi Havuzu deliberately hidden) */}
       <section aria-label="Ana Modüller" className="mt-6 sm:mt-8">
         <div className="grid grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
           {HOME_CARDS.map((card) => {
@@ -279,7 +301,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
         </div>
       </section>
 
-      {/* Quiet Cloud Sync, Session Logout & Android App Install Strip below the fold */}
+      {/* Quiet Cloud Backup, Password, Session Logout & Android App Install Strip */}
       <footer className="mt-8 pt-5 border-t border-slate-200/70 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
         <input
           ref={backupInputRef}
@@ -288,41 +310,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           onChange={handleBackupFileSelected}
           className="hidden"
         />
-        <div className="flex items-center gap-2.5 flex-wrap justify-center sm:justify-start">
-          {!isAndroidApk && isCloudVerified && user ? (
-            <>
-              <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
-                <Cloud className="w-4 h-4" />
-                Kişisel Bulut Aktif · {boundEmail || user.email}
-              </span>
-              <button
-                type="button"
-                onClick={onSignOutGoogle}
-                className="text-slate-500 hover:text-slate-900 font-semibold min-h-[36px] px-2 rounded-lg hover:bg-slate-100 transition-colors"
-              >
-                Gmail Ayır
-              </button>
-            </>
-          ) : !isAndroidApk && syncStatus === 'email-mismatch' && mismatchedGoogleEmail ? (
-            <button
-              type="button"
-              onClick={onGoogleSignIn}
-              className="inline-flex items-center gap-2 min-h-[40px] px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 hover:bg-amber-100 font-semibold transition-colors"
-            >
-              <Cloud className="w-4 h-4 text-amber-700" />
-              Farklı Gmail ({mismatchedGoogleEmail}) — {boundEmail} ile Değiştir
-            </button>
-          ) : !isAndroidApk ? (
-            <button
-              type="button"
-              onClick={onGoogleSignIn}
-              className="inline-flex items-center gap-2 min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-slate-900 font-semibold transition-colors"
-            >
-              <Cloud className="w-4 h-4 text-blue-700" />
-              {boundEmail ? `${boundEmail} Senkronize Et` : 'Gmail Bulut Senkronizasyonu'}
-            </button>
-          ) : null}
-
+        <div className="flex items-center gap-2 flex-wrap justify-center sm:justify-start">
           {boundEmail && (
             <>
               <button

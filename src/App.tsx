@@ -7,6 +7,7 @@ import {
 import { AppHeader } from './components/AppHeader';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeDashboard } from './components/HomeDashboard';
+import { PasswordChangeModal } from './components/PasswordChangeModal';
 import { AksesuarView } from './components/modules/AksesuarView';
 import { CihazlarView } from './components/modules/CihazlarView';
 import { KasaView } from './components/modules/KasaView';
@@ -22,9 +23,20 @@ import {
   clearLocalWipeTombstone,
   executeClientRemoteWipe,
   fetchNetworkStatus,
+  getOrCreateDeviceId,
   isLocalWipeTombstoneActive,
 } from './services/dealerNetworkApi';
-import { signOutUser } from './firebase';
+import {
+  checkCentralDeviceRevoked,
+  getDealerProfileByUid,
+  getOrInitSuperAdminProfile,
+  markDealerPasswordChanged,
+  markSuperAdminPasswordChanged,
+  recordDealerActivity,
+} from './services/firebaseDealerService';
+import { auth, signOutUser } from './firebase';
+import { canDealerAccessSystem } from './utils/dealerDirectory';
+import { isSuperAdminEmail } from './utils/secretAdminGesture';
 import type {
   DealerSessionProfile,
   DeviceRestrictionPolicy,
@@ -52,12 +64,17 @@ function CaddeGsmShell() {
   const [activeModule, setActiveModule] = useState<ModuleKey>('home');
   const isOnline = useOnlineStatus();
 
-  // App-wide authentication tokens & bound emails kept strictly in React memory
   const [sessionRole, setSessionRole] = useState<'admin' | 'dealer' | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [adminUid, setAdminUid] = useState<string | null>(null);
+  const [mustChangeAdminPassword, setMustChangeAdminPassword] = useState(false);
+
   const [dealerToken, setDealerToken] = useState<string | null>(null);
   const [dealerProfile, setDealerProfile] = useState<DealerSessionProfile | null>(null);
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [sessionHydrated, setSessionHydrated] = useState(false);
+
   const [networkStatus, setNetworkStatus] = useState<NetworkStatusSummary>(DEFAULT_NETWORK_STATUS);
   const [isStatusLoading, setIsStatusLoading] = useState(true);
   const [lockdownState, setLockdownState] = useState<AppLockdownState | null>(() =>
@@ -86,15 +103,21 @@ function CaddeGsmShell() {
         ? dealerToken
         : null;
 
-  const shop = useShopData(activeSyncEmail, activeSessionToken);
+  const activeDealerId =
+    sessionRole === 'dealer' ? dealerProfile?.dealerId ?? null : sessionRole === 'admin' ? 'SUPER-ADMIN' : null;
+
+  const shop = useShopData(activeSyncEmail, activeSessionToken, activeDealerId);
 
   const handleSecurityEnforced = useCallback(
     async (type: 'wiped' | 'banned' | 'locked' | 'kicked', message: string) => {
       setSessionRole(null);
       setAdminToken(null);
       setAdminEmail(null);
+      setAdminUid(null);
+      setMustChangeAdminPassword(false);
       setDealerToken(null);
       setDealerProfile(null);
+      setShowPasswordModal(false);
       setActiveRestriction(null);
       setActiveModule('home');
       try {
@@ -123,9 +146,78 @@ function CaddeGsmShell() {
     []
   );
 
+  // Restore persisted Firebase Auth session on reload (Super Admin or Active Dealer)
+  useEffect(() => {
+    if (!shop.authReady || sessionHydrated) return;
+    let cancelled = false;
+
+    const hydrate = async () => {
+      const fbUser = shop.user;
+      if (!fbUser || !fbUser.email) {
+        if (!cancelled) setSessionHydrated(true);
+        return;
+      }
+      const cleanEmail = fbUser.email.trim().toLowerCase();
+      try {
+        if (isSuperAdminEmail(cleanEmail)) {
+          const isPassword = fbUser.providerData.some((p) => p.providerId === 'password');
+          const profile = await getOrInitSuperAdminProfile(
+            fbUser.uid,
+            cleanEmail,
+            isPassword ? 'password' : 'google.com'
+          );
+          if (cancelled) return;
+          setAdminEmail(cleanEmail);
+          setAdminUid(fbUser.uid);
+          setMustChangeAdminPassword(isPassword && !profile.passwordChanged);
+          setSessionRole('admin');
+        } else {
+          const dealer = await getDealerProfileByUid(fbUser.uid);
+          const access = canDealerAccessSystem(dealer);
+          if (cancelled) return;
+          if (!access.allowed || !dealer) {
+            await signOutUser().catch(() => undefined);
+          } else {
+            const devCheck = await checkCentralDeviceRevoked(fbUser.uid, getOrCreateDeviceId());
+            if (cancelled) return;
+            if (devCheck.revoked) {
+              await handleSecurityEnforced(
+                'banned',
+                devCheck.reason || 'Bu cihazın erişimi baş yönetici tarafından iptal edilmiştir.'
+              );
+            } else {
+              setDealerProfile({
+                id: dealer.uid,
+                uid: dealer.uid,
+                dealerId: dealer.dealerId,
+                dealerName: dealer.dealerName,
+                city: dealer.city,
+                email: dealer.email,
+                phone: dealer.phone,
+                username: dealer.username,
+                status: 'active',
+                mustChangePassword: dealer.mustChangePassword,
+                authSource: 'firebase',
+              });
+              setSessionRole('dealer');
+            }
+          }
+        }
+      } catch {
+        // Leave user at login screen if verification fails
+      } finally {
+        if (!cancelled) setSessionHydrated(true);
+      }
+    };
+
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [handleSecurityEnforced, sessionHydrated, shop.authReady, shop.user]);
+
   const applyDirective = useCallback(
     async (directive: DeviceSecurityDirective, currentRole: 'admin' | 'dealer' | null) => {
-      // Admin active session is never restricted/locked on their own phone
       if (currentRole === 'admin') {
         setActiveRestriction(null);
         return;
@@ -149,7 +241,6 @@ function CaddeGsmShell() {
         return;
       }
 
-      // Server confirmed device is no longer wiped/banned -> clear any old tombstone
       if (isLocalWipeTombstoneActive()) {
         clearLocalWipeTombstone();
         setLockdownState((prev) =>
@@ -217,7 +308,6 @@ function CaddeGsmShell() {
     }
   }, [handleSecurityEnforced, sessionRole]);
 
-  // Automatic Device Identity Check-In & Live Heartbeat whenever APK connects to the internet!
   const performAutoCheckin = useCallback(async () => {
     const activeToken =
       sessionRole === 'admin' ? adminToken : sessionRole === 'dealer' ? dealerToken : null;
@@ -227,7 +317,7 @@ function CaddeGsmShell() {
         await applyDirective(res.directive, sessionRole);
       }
     } catch {
-      // Offline or unreachable — will automatically retry on next online/heartbeat tick
+      // Offline or unreachable
     }
   }, [activeSyncEmail, adminToken, applyDirective, dealerToken, sessionRole]);
 
@@ -236,15 +326,44 @@ function CaddeGsmShell() {
     void performAutoCheckin();
   }, [loadStatus, performAutoCheckin]);
 
-  // Continuous live heartbeat (every 10s + on online / focus / visibility restore)
-  // Registers ANY phone running the APK as soon as it touches the internet & enforces remote commands immediately!
+  // Live security heartbeat: verifies centralized Firestore dealer status + device revocation + Express directives
   useEffect(() => {
     const tick = async () => {
       await performAutoCheckin();
+
+      // Centralized Firestore active dealer & device check (works across ALL phones in Turkey!)
+      if (sessionRole === 'dealer' && dealerProfile?.uid && auth.currentUser) {
+        try {
+          const freshDealer = await getDealerProfileByUid(dealerProfile.uid);
+          const check = canDealerAccessSystem(freshDealer);
+          if (!check.allowed) {
+            await handleSecurityEnforced(
+              'locked',
+              check.reason || 'Bayi hesabınız yönetici tarafından donduruldu.'
+            );
+            return;
+          }
+          const devRevoked = await checkCentralDeviceRevoked(
+            dealerProfile.uid,
+            getOrCreateDeviceId()
+          );
+          if (devRevoked.revoked) {
+            await handleSecurityEnforced(
+              'banned',
+              devRevoked.reason || 'Bu cihazın erişimi baş yönetici tarafından iptal edildi.'
+            );
+            return;
+          }
+          await recordDealerActivity(dealerProfile.uid);
+        } catch {
+          // Offline — will re-check when connection returns
+        }
+      }
+
       if (sessionRole === 'dealer' && dealerToken) {
         try {
           const res = await checkDealerSession(dealerToken);
-          setDealerProfile(res.dealer);
+          setDealerProfile((prev) => ({ ...(prev ?? res.dealer), ...res.dealer }));
           if (res.deviceStatus === 'restricted') {
             setActiveRestriction(res.restriction ?? null);
           } else {
@@ -277,7 +396,7 @@ function CaddeGsmShell() {
 
     const interval = window.setInterval(() => {
       void tick();
-    }, 10_000);
+    }, 15_000);
 
     const onTrigger = () => {
       if (document.visibilityState === 'hidden') return;
@@ -294,9 +413,15 @@ function CaddeGsmShell() {
       window.removeEventListener('online', onTrigger);
       document.removeEventListener('visibilitychange', onTrigger);
     };
-  }, [dealerToken, handleSecurityEnforced, loadStatus, performAutoCheckin, sessionRole]);
+  }, [
+    dealerProfile?.uid,
+    dealerToken,
+    handleSecurityEnforced,
+    loadStatus,
+    performAutoCheckin,
+    sessionRole,
+  ]);
 
-  // If Admin blocks the module the dealer is currently viewing, immediately return to Home
   useEffect(() => {
     if (
       sessionRole === 'dealer' &&
@@ -334,29 +459,33 @@ function CaddeGsmShell() {
     setSessionRole(null);
     setAdminToken(null);
     setAdminEmail(null);
+    setAdminUid(null);
+    setMustChangeAdminPassword(false);
     setDealerToken(null);
     setDealerProfile(null);
+    setShowPasswordModal(false);
     setActiveRestriction(null);
     setActiveModule('home');
     void signOutUser().catch(() => undefined);
     void loadStatus();
   }, [loadStatus]);
 
-  // --- App-Launch 2-Tab Entry Gate (Yönetici Girişi & Bayi Girişi) ---
+  // --- App-Launch Clean Bayi Gate (with invisible 9-tap Super Admin entry) ---
   if (!sessionRole) {
     return (
       <AppEntryAuthGate
         networkStatus={networkStatus}
-        isStatusLoading={isStatusLoading}
+        isStatusLoading={isStatusLoading && !sessionHydrated}
         googleUser={shop.user}
-        isCloudVerified={shop.isCloudVerified}
         lockdownState={lockdownState}
         onClearLockdown={() => setLockdownState(null)}
         onGoogleSignIn={(expectedEmail) => shop.handleGoogleSignIn(expectedEmail)}
-        onAdminAuthenticated={(token, verifiedAdminEmail) => {
+        onAdminAuthenticated={(token, verifiedAdminEmail, opts) => {
           clearLocalWipeTombstone();
           setAdminToken(token);
           setAdminEmail(verifiedAdminEmail);
+          setAdminUid(opts?.uid ?? auth.currentUser?.uid ?? null);
+          setMustChangeAdminPassword(Boolean(opts?.requirePasswordChange));
           setDealerToken(null);
           setDealerProfile(null);
           setActiveRestriction(null);
@@ -370,9 +499,14 @@ function CaddeGsmShell() {
           setDealerProfile(profile);
           setAdminToken(null);
           setAdminEmail(null);
+          setAdminUid(null);
+          setMustChangeAdminPassword(false);
           setLockdownState(null);
           setSessionRole('dealer');
           setActiveModule('home');
+          if (profile.mustChangePassword) {
+            setShowPasswordModal(true);
+          }
         }}
         onSecurityEnforced={handleSecurityEnforced}
       />
@@ -392,7 +526,6 @@ function CaddeGsmShell() {
         }}
       />
 
-      {/* Live Admin Restriction Enforcement Banner for Restricted Devices */}
       {sessionRole === 'dealer' && activeRestriction && (
         <div role="alert" className="max-w-5xl w-full mx-auto px-4 sm:px-6 pt-3">
           <div className="rounded-2xl bg-amber-50 border border-amber-300 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-950">
@@ -408,27 +541,19 @@ function CaddeGsmShell() {
         </div>
       )}
 
-      {/* Strict Cross-Account Gmail Mismatch Guard Banner */}
       {shop.syncStatus === 'email-mismatch' && shop.mismatchedGoogleEmail && (
         <div role="alert" className="max-w-5xl w-full mx-auto px-4 sm:px-6 pt-3">
           <div className="rounded-2xl bg-amber-50 border border-amber-300 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
             <div className="flex items-start gap-2.5 min-w-0">
               <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <div className="min-w-0">
-                <div className="font-extrabold">Gmail Hesabı Eşleşmiyor — Bulut Eşitlemesi Durduruldu</div>
+                <div className="font-extrabold">Hesap Eşleşmiyor — Bulut Eşitlemesi Durduruldu</div>
                 <p className="mt-0.5 text-amber-900">
-                  Açık Google hesabı (<strong>{shop.mismatchedGoogleEmail}</strong>) ile giriş yapılan hesap (
+                  Açık Firebase hesabı (<strong>{shop.mismatchedGoogleEmail}</strong>) ile giriş yapılan hesap (
                   <strong>{shop.boundEmail}</strong>) farklı. Verilerin karışmaması için eşitleme engellendi.
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void shop.handleGoogleSignIn(shop.boundEmail)}
-              className="min-h-[36px] px-3.5 rounded-xl bg-amber-900 text-white text-xs font-bold hover:bg-amber-950 transition whitespace-nowrap"
-            >
-              {shop.boundEmail} ile Bağlan
-            </button>
           </div>
         </div>
       )}
@@ -463,10 +588,12 @@ function CaddeGsmShell() {
             user={shop.user}
             isCloudVerified={shop.isCloudVerified}
             isLiveSynced={shop.isLiveSynced}
+            lastSyncedAt={shop.lastSyncedAt}
             onGoogleSignIn={() => void shop.handleGoogleSignIn(shop.boundEmail)}
             onSignOutGoogle={() => void shop.handleSignOut()}
             onExportBackup={shop.exportAccountBackup}
             onImportBackup={shop.importAccountBackup}
+            onOpenPasswordChange={() => setShowPasswordModal(true)}
             onLogoutSession={handleLogoutSession}
           />
         )}
@@ -476,6 +603,12 @@ function CaddeGsmShell() {
             <AdminControlView
               networkStatus={networkStatus}
               initialToken={adminToken}
+              adminUid={adminUid || auth.currentUser?.uid || ''}
+              adminEmail={adminEmail || auth.currentUser?.email || ''}
+              lastCloudSyncedAt={shop.lastSyncedAt}
+              cloudSyncError={shop.errorBanner}
+              onExportAdminBackup={shop.exportAccountBackup}
+              onImportAdminBackup={shop.importAccountBackup}
               onBack={() => {
                 setActiveModule('home');
                 void loadStatus();
@@ -535,7 +668,44 @@ function CaddeGsmShell() {
         )}
       </div>
 
-      {/* Subtle transient action notice */}
+      {/* Mandatory First-Login Super Admin Password Change Modal */}
+      <PasswordChangeModal
+        isOpen={sessionRole === 'admin' && mustChangeAdminPassword}
+        forced
+        title="İlk Giriş Şifre Değişikliği Zorunlu"
+        subtitle="Baş yönetici hesabınızın güvenliği için ilk giriş şifrenizi şimdi yeni bir şifre ile değiştirin."
+        requireCurrentPassword
+        onSuccess={async () => {
+          const uid = adminUid || auth.currentUser?.uid;
+          const email = adminEmail || auth.currentUser?.email || '';
+          if (uid) {
+            await markSuperAdminPasswordChanged(uid, email);
+          }
+          setMustChangeAdminPassword(false);
+        }}
+      />
+
+      {/* Dealer & Admin Voluntary / First-Login Password Change Modal */}
+      <PasswordChangeModal
+        isOpen={showPasswordModal && !(sessionRole === 'admin' && mustChangeAdminPassword)}
+        forced={false}
+        title="Hesap Şifresini Değiştir"
+        subtitle={
+          dealerProfile?.mustChangePassword
+            ? 'Yönetici tarafından verilen geçici şifrenizi kendi kişisel şifrenizle güncelleyin.'
+            : 'Firebase hesabınızın giriş şifresini güvenli bir şekilde güncelleyin.'
+        }
+        requireCurrentPassword
+        onSuccess={async () => {
+          if (sessionRole === 'dealer' && dealerProfile?.uid) {
+            await markDealerPasswordChanged(dealerProfile.uid);
+            setDealerProfile((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
+          }
+          setShowPasswordModal(false);
+        }}
+        onClose={() => setShowPasswordModal(false)}
+      />
+
       {shop.statusMessage && (
         <div
           role="status"
@@ -546,7 +716,6 @@ function CaddeGsmShell() {
         </div>
       )}
 
-      {/* Offline indicator when network drops */}
       {!isOnline && (
         <div
           role="status"

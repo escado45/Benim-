@@ -45,7 +45,8 @@ export function buildAccountStorageScope(email: string | null | undefined): stri
 export function evaluateGmailSyncBinding(
   boundEmail: string | null | undefined,
   googleEmail: string | null | undefined,
-  googleEmailVerified: boolean
+  googleEmailVerified: boolean,
+  isPasswordProvider = false
 ): GmailSyncEvaluation {
   const cleanBound = normalizeSyncEmail(boundEmail);
   const cleanGoogle = normalizeSyncEmail(googleEmail);
@@ -68,7 +69,7 @@ export function evaluateGmailSyncBinding(
     };
   }
 
-  if (!googleEmailVerified) {
+  if (!googleEmailVerified && !isPasswordProvider) {
     return {
       status: 'unverified',
       canSyncCloud: false,

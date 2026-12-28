@@ -46,6 +46,16 @@ test('evaluateGmailSyncBinding blocks cloud sync on email mismatch or unverified
   const synced = evaluateGmailSyncBinding('Bayi1@gmail.com', 'bayi1@GMAIL.com', true);
   assert.equal(synced.status, 'synced');
   assert.equal(synced.canSyncCloud, true);
+
+  // Firebase Email/Password dealer unlocks cloud sync on exact email match
+  const passwordDealerSynced = evaluateGmailSyncBinding('bayi1@gmail.com', 'bayi1@gmail.com', false, true);
+  assert.equal(passwordDealerSynced.status, 'synced');
+  assert.equal(passwordDealerSynced.canSyncCloud, true);
+
+  // Dealer A vs Dealer B strict cross-account block even with password provider
+  const crossDealerMismatch = evaluateGmailSyncBinding('bayi1@gmail.com', 'bayi2@gmail.com', false, true);
+  assert.equal(crossDealerMismatch.status, 'email-mismatch');
+  assert.equal(crossDealerMismatch.canSyncCloud, false);
 });
 
 test('buildOfflineToCloudMergePlan preserves local-only records and stamps authenticated cloud UID', () => {

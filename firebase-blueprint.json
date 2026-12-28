@@ -1,5 +1,254 @@
 {
   "entities": {
+    "SystemAdmin": {
+      "title": "SystemAdmin",
+      "description": "Tek baş yönetici hesabı güvenlik profili ve ilk giriş şifre değişim takibi.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin"]
+        },
+        "passwordChanged": {
+          "type": "boolean"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "role", "passwordChanged", "lastLoginAt", "createdAt", "updatedAt"]
+    },
+    "CentralDealer": {
+      "title": "CentralDealer",
+      "description": "Baş yönetici tarafından oluşturulan merkezi bayi hesabı ve yetki kaydı.",
+      "type": "object",
+      "properties": {
+        "dealerId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 40,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "dealerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "city": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "email": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 120
+        },
+        "username": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "role": {
+          "type": "string",
+          "enum": ["dealer"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "frozen", "deleted"]
+        },
+        "statusReason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "mustChangePassword": {
+          "type": "boolean"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "dealerId",
+        "dealerName",
+        "city",
+        "email",
+        "username",
+        "phone",
+        "role",
+        "status",
+        "statusReason",
+        "mustChangePassword",
+        "lastLoginAt",
+        "lastActiveAt",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RegisteredDevice": {
+      "title": "RegisteredDevice",
+      "description": "Sisteme giriş yapmış ve merkezi takibe alınmış telefon/uygulama cihaz kaydı.",
+      "type": "object",
+      "properties": {
+        "identityCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "dealerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "dealerName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "city": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "dealer"]
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["android-apk", "web-mobile", "web-desktop"]
+        },
+        "deviceModel": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "osVersion": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "appVersion": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked"]
+        },
+        "statusReason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "identityCode",
+        "dealerUid",
+        "dealerId",
+        "dealerName",
+        "email",
+        "city",
+        "role",
+        "platform",
+        "deviceModel",
+        "osVersion",
+        "appVersion",
+        "status",
+        "statusReason",
+        "lastActiveAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Baş yönetici güvenlik ve bayi işlem geçmişi kaydı (değiştirilemez).",
+      "type": "object",
+      "properties": {
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorEmail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "action": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "target": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["actorUid", "actorEmail", "action", "target", "details", "createdAt"]
+    },
     "RepairTicket": {
       "title": "RepairTicket",
       "description": "Teknik Servis cihaz onarım kaydı.",
@@ -10,6 +259,10 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerId": {
+          "type": "string",
+          "maxLength": 40
         },
         "customerName": {
           "type": "string",
@@ -66,7 +319,21 @@
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "customerName", "phone", "deviceModel", "issue", "estimatedPrice", "deposit", "status", "warrantyMonths", "warrantyEndsAt", "deliveredAt", "createdAt", "updatedAt"]
+      "required": [
+        "ownerId",
+        "customerName",
+        "phone",
+        "deviceModel",
+        "issue",
+        "estimatedPrice",
+        "deposit",
+        "status",
+        "warrantyMonths",
+        "warrantyEndsAt",
+        "deliveredAt",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "AccessoryItem": {
       "title": "AccessoryItem",
@@ -78,6 +345,10 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerId": {
+          "type": "string",
+          "maxLength": 40
         },
         "name": {
           "type": "string",
@@ -117,7 +388,19 @@
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "name", "category", "costPrice", "salePrice", "stock", "minStock", "qrCode", "visualNotes", "createdAt", "updatedAt"]
+      "required": [
+        "ownerId",
+        "name",
+        "category",
+        "costPrice",
+        "salePrice",
+        "stock",
+        "minStock",
+        "qrCode",
+        "visualNotes",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "DeviceItem": {
       "title": "DeviceItem",
@@ -129,6 +412,10 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerId": {
+          "type": "string",
+          "maxLength": 40
         },
         "brandModel": {
           "type": "string",
@@ -166,11 +453,20 @@
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "brandModel", "condition", "buyPrice", "sellPrice", "status", "createdAt", "updatedAt"]
+      "required": [
+        "ownerId",
+        "brandModel",
+        "condition",
+        "buyPrice",
+        "sellPrice",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "SharedDevice": {
       "title": "SharedDevice",
-      "description": "Ortak Cihaz Havuzu bayi paylaşım kaydı.",
+      "description": "Ortak Cihaz Havuzu bayi paylaşım kaydı (kapalı).",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -178,6 +474,10 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dealerId": {
+          "type": "string",
+          "maxLength": 40
         },
         "dealerName": {
           "type": "string",
@@ -230,9 +530,13 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "dealerId": {
+          "type": "string",
+          "maxLength": 40
+        },
         "customerName": {
           "type": "string",
-          "minLength": 2,
+          "minLength": 1,
           "maxLength": 100
         },
         "phone": {
@@ -241,7 +545,7 @@
         },
         "description": {
           "type": "string",
-          "minLength": 2,
+          "minLength": 1,
           "maxLength": 250
         },
         "totalAmount": {
@@ -267,7 +571,17 @@
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "customerName", "phone", "description", "totalAmount", "paidAmount", "status", "createdAt", "updatedAt"]
+      "required": [
+        "ownerId",
+        "customerName",
+        "phone",
+        "description",
+        "totalAmount",
+        "paidAmount",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "CashEntry": {
       "title": "CashEntry",
@@ -280,13 +594,25 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "dealerId": {
+          "type": "string",
+          "maxLength": 40
+        },
         "type": {
           "type": "string",
           "enum": ["Gelir", "Gider"]
         },
         "category": {
           "type": "string",
-          "enum": ["Teknik Servis", "Aksesuar", "Cihaz Satış", "Veresiye Tahsilat", "Toptancı / Parça", "Dükkan Gideri", "Diğer"]
+          "enum": [
+            "Teknik Servis",
+            "Aksesuar",
+            "Cihaz Satış",
+            "Veresiye Tahsilat",
+            "Toptancı / Parça",
+            "Dükkan Gideri",
+            "Diğer"
+          ]
         },
         "description": {
           "type": "string",
@@ -313,7 +639,7 @@
     },
     "DealerProduct": {
       "title": "DealerProduct",
-      "description": "Bayi ağı ortak paylaşım ürünü (yalnızca yönetici onayı sonrası görünür).",
+      "description": "Ortak bayi paylaşım ürünü (kapalı).",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -364,33 +690,49 @@
     }
   },
   "firestore": {
+    "/system_admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/SystemAdmin" },
+      "description": "Baş yönetici güvenlik ve ilk şifre değişim kaydı."
+    },
+    "/dealers/{dealerUid}": {
+      "schema": { "$ref": "#/entities/CentralDealer" },
+      "description": "Baş yönetici tarafından tanımlanan merkezi bayi hesapları."
+    },
+    "/registered_devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/RegisteredDevice" },
+      "description": "Sisteme bağlanan telefon ve cihaz takip kayıtları."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Değiştirilemez baş yönetici işlem geçmişi."
+    },
     "/repairs/{repairId}": {
       "schema": { "$ref": "#/entities/RepairTicket" },
-      "description": "Teknik Servis cihaz onarım kayıtları."
+      "description": "Bayi bazında izole Teknik Servis cihaz onarım kayıtları."
     },
     "/accessories/{accessoryId}": {
       "schema": { "$ref": "#/entities/AccessoryItem" },
-      "description": "Aksesuar envanteri ve fiyat bilgileri."
+      "description": "Bayi bazında izole aksesuar envanteri ve fiyat bilgileri."
     },
     "/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/DeviceItem" },
-      "description": "Mağaza cihaz stok kayıtları."
+      "description": "Bayi bazında izole mağaza cihaz stok kayıtları."
     },
     "/shared_devices/{sharedDeviceId}": {
       "schema": { "$ref": "#/entities/SharedDevice" },
-      "description": "Ortak cihaz havuzu kayıtları."
+      "description": "Ortak cihaz havuzu kayıtları (şu an kapalı)."
     },
     "/credits/{creditId}": {
       "schema": { "$ref": "#/entities/CreditRecord" },
-      "description": "Müşteri veresiye ve tahsilat kayıtları."
+      "description": "Bayi bazında izole müşteri veresiye ve tahsilat kayıtları."
     },
     "/cash_entries/{entryId}": {
       "schema": { "$ref": "#/entities/CashEntry" },
-      "description": "Kasa gelir ve gider hareketleri."
+      "description": "Bayi bazında izole kasa gelir ve gider hareketleri."
     },
     "/dealer_products/{productId}": {
       "schema": { "$ref": "#/entities/DealerProduct" },
-      "description": "Bayi ağı onaylı ortak paylaşım ürünleri."
+      "description": "Ortak bayi ürünleri (şu an kapalı)."
     }
   }
 }

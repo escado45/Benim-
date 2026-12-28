@@ -83,17 +83,31 @@ function buildRepairCashDescription(customerName: string, issue: string): string
   return full.slice(0, 250);
 }
 
-export function useShopData(boundEmail: string | null, sessionToken: string | null = null) {
+export function useShopData(
+  boundEmail: string | null,
+  sessionToken: string | null = null,
+  activeDealerId: string | null = null
+) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
   const accountScope = useMemo(() => buildAccountStorageScope(boundEmail), [boundEmail]);
+  const isPasswordProvider = useMemo(
+    () => Boolean(user?.providerData?.some((p) => p.providerId === 'password')),
+    [user]
+  );
   const syncEval = useMemo(
-    () => evaluateGmailSyncBinding(boundEmail, user?.email, Boolean(user?.emailVerified)),
-    [boundEmail, user]
+    () =>
+      evaluateGmailSyncBinding(
+        boundEmail,
+        user?.email,
+        Boolean(user?.emailVerified),
+        isPasswordProvider
+      ),
+    [boundEmail, isPasswordProvider, user]
   );
 
-  // Layer 1: Firestore real-time cloud sync (verified Firebase Google email === bound Gmail)
+  // Layer 1: Firestore real-time cloud sync (verified Google OR Firebase Email/Password === bound email)
   const isCloudVerified = syncEval.canSyncCloud;
   const activeOwnerId =
     isCloudVerified && user
@@ -101,6 +115,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       : accountScope
         ? `local_${accountScope}`
         : 'unauthenticated';
+  const cleanDealerId = activeDealerId?.trim() || undefined;
 
   const [data, setData] = useState<ShopDataState>(() =>
     accountScope ? loadScopedLocalShopData(accountScope) : createEmptyShopData()
@@ -636,6 +651,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       const entry: CashEntry = {
         id: entryId,
         ownerId: activeOwnerId,
+        ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
         type: input.type,
         category: input.category,
         description: input.description.trim(),
@@ -653,7 +669,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       }
       return entry;
     },
-    [activeOwnerId, clearDeletedTombstone, isCloudVerified, updateState]
+    [activeOwnerId, cleanDealerId, clearDeletedTombstone, isCloudVerified, updateState]
   );
 
   const deleteCashEntry = useCallback(
@@ -691,6 +707,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       const ticket: RepairTicket = {
         id: ticketId,
         ownerId: activeOwnerId,
+        ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
         customerName: input.customerName.trim(),
         phone: input.phone.trim(),
         deviceModel: 'Teknik Servis',
@@ -712,6 +729,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
           ? {
               id: getRepairAutoCreditId(ticketId),
               ownerId: activeOwnerId,
+              ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
               customerName: ticket.customerName || 'İsimsiz Müşteri',
               phone: ticket.phone,
               description: buildRepairCreditDescription(ticket.issue),
@@ -1138,6 +1156,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       const item: AccessoryItem = {
         id: generateRecordId('acc'),
         ownerId: activeOwnerId,
+        ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
         name: input.name.trim(),
         category: input.category,
         costPrice: Math.round(input.costPrice),
@@ -1162,7 +1181,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       showNotice('Aksesuar kaydedildi');
       return item;
     },
-    [accountScope, activeOwnerId, isCloudVerified, showNotice, updateState]
+    [accountScope, activeOwnerId, cleanDealerId, isCloudVerified, showNotice, updateState]
   );
 
   const sellAccessory = useCallback(
@@ -1243,6 +1262,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       const item: DeviceItem = {
         id: generateRecordId('dev'),
         ownerId: activeOwnerId,
+        ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
         brandModel: input.brandModel.trim(),
         specs: input.specs.trim(),
         condition: input.condition,
@@ -1263,7 +1283,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       showNotice('Cihaz stoğa eklendi');
       return item;
     },
-    [activeOwnerId, isCloudVerified, showNotice, updateState]
+    [activeOwnerId, cleanDealerId, isCloudVerified, showNotice, updateState]
   );
 
   const updateDeviceStatus = useCallback(
@@ -1413,6 +1433,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       const record: CreditRecord = {
         id: generateRecordId('crd'),
         ownerId: activeOwnerId,
+        ...(cleanDealerId ? { dealerId: cleanDealerId } : {}),
         customerName: input.customerName.trim(),
         phone: input.phone.trim(),
         description: input.description.trim(),
@@ -1433,7 +1454,7 @@ export function useShopData(boundEmail: string | null, sessionToken: string | nu
       showNotice('Veresiye kaydı eklendi');
       return record;
     },
-    [activeOwnerId, isCloudVerified, showNotice, updateState]
+    [activeOwnerId, cleanDealerId, isCloudVerified, showNotice, updateState]
   );
 
   const collectCreditPayment = useCallback(
