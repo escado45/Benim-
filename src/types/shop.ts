@@ -14,6 +14,8 @@ export type PoolProductCondition =
   | 'Yurt Dışı'
   | 'Kutusuz / Temiz';
 
+export type PoolApprovalStatus = 'pending' | 'approved' | 'rejected';
+
 export interface PoolProduct {
   productId: string;
   ownerUid: string;
@@ -29,6 +31,8 @@ export interface PoolProduct {
   price: number;
   description: string;
   images: string[];
+  approvalStatus: PoolApprovalStatus;
+  rejectionReason: string;
   createdAt: string;
   updatedAt: string;
 }

@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -14,6 +16,7 @@ import {
   Store,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import type { PoolProduct } from '../../../types/shop';
 import { buildPoolWhatsAppUrl } from '../../../utils/sharedPool';
@@ -22,10 +25,14 @@ import { formatTRY } from '../../../utils/shopLogic';
 interface PoolProductDetailModalProps {
   product: PoolProduct | null;
   canManage: boolean;
+  isSuperAdmin?: boolean;
   isDeleting?: boolean;
+  isModerating?: boolean;
   onClose: () => void;
   onEdit: (product: PoolProduct) => void;
   onDelete: (product: PoolProduct) => Promise<void>;
+  onApprove?: (product: PoolProduct) => Promise<void>;
+  onReject?: (product: PoolProduct, reason: string) => Promise<void>;
 }
 
 function formatDate(iso: string): string {
@@ -44,17 +51,25 @@ function formatDate(iso: string): string {
 export const PoolProductDetailModal: React.FC<PoolProductDetailModalProps> = ({
   product,
   canManage,
+  isSuperAdmin = false,
   isDeleting = false,
+  isModerating = false,
   onClose,
   onEdit,
   onDelete,
+  onApprove,
+  onReject,
 }) => {
   const [activePhotoIndex, setActivePhotoIndex] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showRejectBox, setShowRejectBox] = useState(false);
+  const [rejectReason, setRejectReason] = useState('');
 
   useEffect(() => {
     setActivePhotoIndex(0);
     setConfirmDelete(false);
+    setShowRejectBox(false);
+    setRejectReason('');
   }, [product?.productId]);
 
   if (!product) return null;
@@ -73,6 +88,13 @@ export const PoolProductDetailModal: React.FC<PoolProductDetailModalProps> = ({
     setActivePhotoIndex((idx) => (idx + 1) % images.length);
   };
 
+  const handleConfirmReject = async () => {
+    if (!onReject) return;
+    await onReject(product, rejectReason);
+    setShowRejectBox(false);
+    setRejectReason('');
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 p-0 sm:p-4 overflow-y-auto"
@@ -88,9 +110,29 @@ export const PoolProductDetailModal: React.FC<PoolProductDetailModalProps> = ({
         {/* Top Bar */}
         <div className="px-5 py-3.5 bg-white border-b border-slate-100 flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
-            <span className="inline-block text-[11px] font-extrabold px-2.5 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200">
-              {product.condition}
-            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-block text-[11px] font-extrabold px-2.5 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200">
+                {product.condition}
+              </span>
+              {product.approvalStatus === 'pending' && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2.5 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300">
+                  <Clock className="w-3 h-3" />
+                  Yönetici Onayı Bekliyor
+                </span>
+              )}
+              {product.approvalStatus === 'rejected' && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2.5 py-0.5 rounded-md bg-red-100 text-red-800 border border-red-200">
+                  <XCircle className="w-3 h-3" />
+                  Reddedildi
+                </span>
+              )}
+              {product.approvalStatus === 'approved' && (isSuperAdmin || canManage) && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  <CheckCircle2 className="w-3 h-3" />
+                  Onaylı · Yayında
+                </span>
+              )}
+            </div>
             <h2 className="mt-1 text-base sm:text-lg font-extrabold text-slate-900 truncate">
               {product.brand} {product.model}
             </h2>
@@ -107,6 +149,105 @@ export const PoolProductDetailModal: React.FC<PoolProductDetailModalProps> = ({
 
         {/* Scrollable Content */}
         <div className="overflow-y-auto p-5 space-y-5">
+          {/* Approval Status Info / Super Admin Quick Moderation */}
+          {product.approvalStatus === 'pending' && (
+            <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 space-y-2.5">
+              <div className="flex items-start gap-2.5 text-xs text-amber-950">
+                <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-extrabold">Yönetici Onayı Bekliyor</div>
+                  <p className="mt-0.5 text-amber-900/90 leading-relaxed">
+                    {isSuperAdmin
+                      ? 'Bu ilan bayi tarafından paylaşıldı. Onayladığınız anda tüm bayilerin ortak cihaz havuzunda yayınlanır.'
+                      : 'Ürününüz yönetici onayına gönderildi. Onaylandığında tüm bayilerin ortak havuzunda otomatik olarak görüntülenecektir.'}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {product.approvalStatus === 'rejected' && (
+            <div className="rounded-2xl bg-red-50 border border-red-200 p-3.5 flex items-start gap-2.5 text-xs text-red-900">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-extrabold">İlan Yönetici Tarafından Reddedildi</div>
+                {product.rejectionReason && (
+                  <p className="mt-0.5 font-semibold">{product.rejectionReason}</p>
+                )}
+                {!isSuperAdmin && canManage && (
+                  <p className="mt-1 text-red-800/80">
+                    Bilgileri veya fotoğrafları &ldquo;Ürünü Düzenle&rdquo; ile güncelleyerek yeniden onaya gönderebilirsiniz.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {isSuperAdmin && (onApprove || onReject) && (
+            <div className="rounded-2xl bg-slate-900 text-white p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-extrabold text-blue-100">
+                  Baş Yönetici Onay İşlemleri
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onApprove && product.approvalStatus !== 'approved' && (
+                    <button
+                      type="button"
+                      disabled={isModerating}
+                      onClick={() => void onApprove(product)}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      {isModerating ? 'İşleniyor...' : 'Onayla ve Yayınla'}
+                    </button>
+                  )}
+                  {onReject && product.approvalStatus !== 'rejected' && (
+                    <button
+                      type="button"
+                      disabled={isModerating}
+                      onClick={() => setShowRejectBox((v) => !v)}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-red-600/90 hover:bg-red-600 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                    >
+                      <XCircle className="w-4 h-4" />
+                      Reddet
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {showRejectBox && onReject && (
+                <div className="pt-2 border-t border-white/10 space-y-2">
+                  <input
+                    type="text"
+                    value={rejectReason}
+                    onChange={(e) => setRejectReason(e.target.value)}
+                    placeholder="Red nedeni (opsiyonel, ör. Eksik fotoğraf veya fiyat kontrolü)..."
+                    maxLength={200}
+                    className="w-full min-h-[38px] px-3 rounded-xl bg-white text-slate-900 text-xs focus:outline-none"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={isModerating}
+                      onClick={() => setShowRejectBox(false)}
+                      className="min-h-[34px] px-3 rounded-lg bg-white/10 text-xs font-semibold text-white"
+                    >
+                      Vazgeç
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isModerating}
+                      onClick={() => void handleConfirmReject()}
+                      className="min-h-[34px] px-3.5 rounded-lg bg-red-600 text-white text-xs font-bold disabled:opacity-50"
+                    >
+                      {isModerating ? 'Kaydediliyor...' : 'Reddi Onayla'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Interactive Photo Gallery */}
           <div className="space-y-2.5">
             <div className="relative aspect-[4/3] w-full rounded-2xl overflow-hidden bg-slate-100 border border-slate-200/80 flex items-center justify-center">
@@ -152,7 +293,7 @@ export const PoolProductDetailModal: React.FC<PoolProductDetailModalProps> = ({
               <div className="grid grid-cols-4 gap-2">
                 {images.map((url, idx) => (
                   <button
-                    key={url}
+                    key={`${product.productId}-thumb-${idx}`}
                     type="button"
                     onClick={() => setActivePhotoIndex(idx)}
                     aria-label={`Fotoğraf ${idx + 1} göster`}
@@ -260,11 +401,11 @@ export const PoolProductDetailModal: React.FC<PoolProductDetailModalProps> = ({
               className="w-full min-h-[50px] px-5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white text-sm font-extrabold inline-flex items-center justify-center gap-2.5 shadow-sm transition"
             >
               <MessageCircle className="w-5 h-5 shrink-0" />
-              WHATSAPP İLE İLETİŞİM
+              WHATSAPP İLE İLETİŞİM ({product.ownerPhone})
             </a>
           ) : (
             <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs font-semibold text-amber-900 text-center">
-              Bu bayinin hesabında kayıtlı WhatsApp telefon numarası bulunmamaktadır.
+              Bu ilanda geçerli WhatsApp telefon numarası bulunmamaktadır.
             </div>
           )}
 

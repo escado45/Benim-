@@ -761,8 +761,16 @@
           "maxItems": 4,
           "items": {
             "type": "string",
-            "maxLength": 1500
+            "maxLength": 220000
           }
+        },
+        "approvalStatus": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "rejectionReason": {
+          "type": "string",
+          "maxLength": 200
         },
         "createdAt": {
           "type": "string",
@@ -788,6 +796,8 @@
         "price",
         "description",
         "images",
+        "approvalStatus",
+        "rejectionReason",
         "createdAt",
         "updatedAt"
       ]

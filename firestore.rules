@@ -334,7 +334,10 @@ service cloud.firestore {
     }
 
     function isValidPoolImageUrl(val) {
-      return val is string && val.size() >= 8 && val.size() <= 1500;
+      return val is string
+        && val.size() >= 11
+        && val.size() <= 220000
+        && (val[0:8] == 'https://' || val[0:11] == 'data:image/');
     }
 
     function isValidPoolImages(images) {
@@ -350,12 +353,12 @@ service cloud.firestore {
       return data.keys().hasAll([
         'productId', 'ownerUid', 'ownerName', 'ownerPhone', 'ownerCity', 'ownerDealerId',
         'brand', 'model', 'storage', 'color', 'condition', 'price', 'description',
-        'images', 'createdAt', 'updatedAt'
+        'images', 'approvalStatus', 'rejectionReason', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
         'productId', 'ownerUid', 'ownerName', 'ownerPhone', 'ownerCity', 'ownerDealerId',
         'brand', 'model', 'storage', 'color', 'condition', 'price', 'description',
-        'images', 'createdAt', 'updatedAt'
+        'images', 'approvalStatus', 'rejectionReason', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.productId)
       && isValidId(data.ownerUid)
@@ -371,6 +374,8 @@ service cloud.firestore {
       && isValidPosNumber(data.price, 10000000)
       && data.description is string && data.description.size() <= 1000
       && isValidPoolImages(data.images)
+      && data.approvalStatus in ['pending', 'approved', 'rejected']
+      && data.rejectionReason is string && data.rejectionReason.size() <= 200
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -693,31 +698,68 @@ service cloud.firestore {
       allow delete: if isValidId(productId) && isSuperAdmin();
     }
 
-    // --- Ortak Cihaz Havuzu (Shared Device Pool) ---
+    // --- Ortak Cihaz Havuzu (Shared Device Pool with Admin Approval) ---
     match /pool_products/{productId} {
-      allow get: if isValidId(productId) && isAuthorizedAccount();
-      allow list: if isAuthorizedAccount();
+      allow get: if isValidId(productId)
+        && (
+          isSuperAdmin()
+          || (
+            isActiveDealer()
+            && (
+              existing().ownerUid == request.auth.uid
+              || !('approvalStatus' in existing())
+              || existing().approvalStatus == 'approved'
+            )
+          )
+        );
+      allow list: if isSuperAdmin()
+        || (
+          isActiveDealer()
+          && (existing().approvalStatus == 'approved' || existing().ownerUid == request.auth.uid)
+        );
       allow create: if isSignedIn()
         && isValidId(productId)
         && isValidPoolProduct(incoming())
         && incoming().productId == productId
         && incoming().ownerUid == request.auth.uid
-        && (isSuperAdmin() || isPoolSharingDealer())
+        && (
+          (isSuperAdmin() && incoming().approvalStatus in ['approved', 'pending'])
+          || (isPoolSharingDealer() && incoming().approvalStatus == 'pending' && incoming().rejectionReason == '')
+        )
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
         && isValidId(productId)
         && isValidPoolProduct(incoming())
-        && (isSuperAdmin() || (isActiveDealer() && existing().ownerUid == request.auth.uid))
         && incoming().productId == existing().productId
         && incoming().ownerUid == existing().ownerUid
         && incoming().ownerDealerId == existing().ownerDealerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'ownerName', 'ownerPhone', 'ownerCity', 'brand', 'model',
-          'storage', 'color', 'condition', 'price', 'description', 'images', 'updatedAt'
-        ]);
+        && (
+          (
+            isSuperAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerName', 'ownerPhone', 'ownerCity', 'brand', 'model',
+              'storage', 'color', 'condition', 'price', 'description',
+              'images', 'approvalStatus', 'rejectionReason', 'updatedAt'
+            ])
+          )
+          || (
+            isActiveDealer()
+            && existing().ownerUid == request.auth.uid
+            && (
+              incoming().approvalStatus == 'pending'
+              || ('approvalStatus' in existing() && incoming().approvalStatus == existing().approvalStatus)
+            )
+            && incoming().rejectionReason == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerName', 'ownerPhone', 'ownerCity', 'brand', 'model',
+              'storage', 'color', 'condition', 'price', 'description',
+              'images', 'approvalStatus', 'rejectionReason', 'updatedAt'
+            ])
+          )
+        );
       allow delete: if isValidId(productId)
         && (isSuperAdmin() || (isActiveDealer() && existing().ownerUid == request.auth.uid));
     }

@@ -171,6 +171,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     );
 
     const unsubPool = subscribePoolProducts(
+      { isSuperAdmin: true, currentUid: adminUid },
       (list) => setPoolProducts(list),
       () => {
         // Non-blocking
@@ -188,7 +189,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       unsubLogs();
       unsubPool();
     };
-  }, []);
+  }, [adminUid]);
 
   const flashNotice = (msg: string) => {
     setActionError(null);
@@ -207,6 +208,11 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
     }
     return { total: dealers.length, active, frozen, cityCount: cities.size };
   }, [dealers]);
+
+  const pendingPoolCount = useMemo(
+    () => poolProducts.filter((p) => p.approvalStatus === 'pending').length,
+    [poolProducts]
+  );
 
   const filteredDealers = useMemo(
     () =>
@@ -485,7 +491,10 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
             { id: 'dealers', label: `Bayi Yönetimi (${dealers.length})`, icon: Users },
             {
               id: 'pool-permissions',
-              label: `Bayi Ürün Paylaşım Yetkisi (${poolProducts.length})`,
+              label:
+                pendingPoolCount > 0
+                  ? `Havuz Yetkisi & Onay (${pendingPoolCount} Bekleyen)`
+                  : `Bayi Ürün Paylaşım Yetkisi (${poolProducts.length})`,
               icon: Share2,
             },
             { id: 'devices', label: `Bağlı Cihazlar (${devices.length})`, icon: Smartphone },

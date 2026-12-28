@@ -1,4 +1,8 @@
-import type { PoolProduct, PoolProductCondition } from '../types/shop';
+import type {
+  PoolApprovalStatus,
+  PoolProduct,
+  PoolProductCondition,
+} from '../types/shop';
 
 export const POOL_PRODUCT_CONDITIONS: readonly PoolProductCondition[] = [
   'Sıfır',
@@ -16,6 +20,7 @@ export const POOL_STORAGE_PRESETS: readonly string[] = [
 ] as const;
 
 export const MAX_POOL_IMAGES = 4;
+export const MAX_INLINE_IMAGE_LENGTH = 220_000;
 
 export type PoolSortOption = 'newest' | 'price-asc' | 'price-desc';
 
@@ -25,6 +30,7 @@ export interface PoolFilterParams {
   maxPrice?: number | string | null;
   sort?: PoolSortOption;
   ownerUid?: string;
+  approvalStatus?: 'all' | PoolApprovalStatus;
 }
 
 export interface PoolProductFormInput {
@@ -56,8 +62,23 @@ export interface PoolUserContext {
   canSharePool: boolean;
 }
 
+/**
+ * Normalizes Turkish and Latin characters cleanly so brand/model search works
+ * reliably regardless of Turkish dotted/dotless I/İ/ı/i or diacritics
+ * (e.g. "IPHONE", "İPHONE", "iphone", "şarj"/"sarj", "XİAOMİ"/"xiaomi").
+ */
 export function normalizeTurkishText(value: string): string {
-  return value.toLocaleLowerCase('tr-TR').trim();
+  return value
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .trim();
 }
 
 export function parseOptionalPrice(value: number | string | null | undefined): number | null {
@@ -71,6 +92,27 @@ export function parseOptionalPrice(value: number | string | null | undefined): n
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+export function isValidPoolImageEntry(value: string): boolean {
+  const clean = value.trim();
+  if (clean.length < 8 || clean.length > MAX_INLINE_IMAGE_LENGTH) return false;
+  return clean.startsWith('https://') || clean.startsWith('data:image/');
+}
+
+export function resolveInitialApprovalStatus(isSuperAdmin: boolean): PoolApprovalStatus {
+  return isSuperAdmin ? 'approved' : 'pending';
+}
+
+export function canUserSeePoolProduct(
+  user: PoolUserContext,
+  product: Pick<PoolProduct, 'ownerUid' | 'approvalStatus'>
+): boolean {
+  if (!user.uid) return false;
+  if (user.isSuperAdmin) return true;
+  if (!user.isActiveDealer) return false;
+  if (product.approvalStatus === 'approved') return true;
+  return product.ownerUid === user.uid;
+}
+
 export function filterAndSortPoolProducts(
   products: readonly PoolProduct[],
   params: PoolFilterParams
@@ -80,15 +122,17 @@ export function filterAndSortPoolProducts(
   const maxPrice = parseOptionalPrice(params.maxPrice);
   const sort: PoolSortOption = params.sort ?? 'newest';
   const ownerUid = (params.ownerUid ?? '').trim();
+  const approvalStatus = params.approvalStatus ?? 'all';
 
   const filtered = products.filter((item) => {
     if (ownerUid && item.ownerUid !== ownerUid) return false;
+    if (approvalStatus !== 'all' && item.approvalStatus !== approvalStatus) return false;
     if (minPrice !== null && item.price < minPrice) return false;
     if (maxPrice !== null && item.price > maxPrice) return false;
 
     if (!query) return true;
     const haystack = normalizeTurkishText(
-      `${item.brand} ${item.model} ${item.description} ${item.storage} ${item.color} ${item.ownerName}`
+      `${item.brand} ${item.model} ${item.description} ${item.storage} ${item.color} ${item.ownerName} ${item.ownerCity}`
     );
     const tokens = query.split(/\s+/).filter(Boolean);
     return tokens.every((token) => haystack.includes(token));
@@ -146,12 +190,12 @@ export function validatePoolProductInput(
 
   const cleanImages = input.images
     .map((u) => u.trim())
-    .filter((u) => u.length > 0 && u.length <= 1500);
+    .filter((u) => isValidPoolImageEntry(u));
 
   if (cleanImages.length + pendingNewImageCount > MAX_POOL_IMAGES) {
     return {
       ok: false,
-      error: `En fazla ${MAX_POOL_IMAGES} adet fotoğraf yüklenebilirsiniz.`,
+      error: `En fazla ${MAX_POOL_IMAGES} adet fotoğraf yükleyebilirsiniz.`,
     };
   }
 
@@ -172,10 +216,6 @@ export function validatePoolProductInput(
 
 /**
  * Formats Turkish phone numbers to E.164 digits without '+' for wa.me links.
- * Examples:
- *  - "0531 388 55 90" -> "905313885590"
- *  - "+90 (532) 111 22 33" -> "905321112233"
- *  - "5313885590" -> "905313885590"
  */
 export function formatTurkishWhatsAppPhone(rawPhone: string): string {
   const digits = rawPhone.replace(/\D/g, '');
@@ -195,7 +235,9 @@ export function formatTurkishWhatsAppPhone(rawPhone: string): string {
   return digits;
 }
 
-export function buildPoolWhatsAppMessage(product: Pick<PoolProduct, 'brand' | 'model' | 'storage' | 'price'>): string {
+export function buildPoolWhatsAppMessage(
+  product: Pick<PoolProduct, 'brand' | 'model' | 'storage' | 'price'>
+): string {
   const storagePart = product.storage ? ` (${product.storage})` : '';
   const pricePart =
     Number.isFinite(product.price) && product.price > 0

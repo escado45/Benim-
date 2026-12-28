@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   CheckCircle2,
+  Clock,
   Images,
   Lock,
   MapPin,
@@ -12,8 +13,9 @@ import {
   Smartphone,
   Store,
   X,
+  XCircle,
 } from 'lucide-react';
-import type { PoolProduct } from '../../../types/shop';
+import type { PoolApprovalStatus, PoolProduct } from '../../../types/shop';
 import {
   canUserCreatePoolProduct,
   canUserManagePoolProduct,
@@ -27,7 +29,9 @@ import {
   SUPER_ADMIN_POOL_DEALER_ID,
   SUPER_ADMIN_POOL_NAME,
   SUPER_ADMIN_POOL_PHONE,
+  approvePoolProduct,
   deletePoolProduct,
+  rejectPoolProduct,
   subscribePoolProducts,
 } from '../../../services/poolService';
 import { PoolProductDetailModal } from './PoolProductDetailModal';
@@ -35,6 +39,7 @@ import { PoolProductFormModal, type PoolAuthorInfo } from './PoolProductFormModa
 
 interface OrtakCihazHavuzuViewProps {
   currentUid: string;
+  adminEmail?: string;
   isSuperAdmin: boolean;
   isActiveDealer: boolean;
   canSharePool: boolean;
@@ -44,6 +49,9 @@ interface OrtakCihazHavuzuViewProps {
   dealerId?: string;
   isReadOnlyRestricted?: boolean;
 }
+
+type DealerPoolViewTab = 'pool' | 'mine';
+type AdminPoolFilterTab = 'all' | PoolApprovalStatus;
 
 function formatShortDate(iso: string): string {
   if (!iso) return 'Yeni';
@@ -58,6 +66,7 @@ function formatShortDate(iso: string): string {
 
 export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
   currentUid,
+  adminEmail = '',
   isSuperAdmin,
   isActiveDealer,
   canSharePool,
@@ -72,6 +81,10 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // View tabs (Dealer: Ortak Havuz vs Benim İlanlarım; Admin: Approval Status filter)
+  const [dealerTab, setDealerTab] = useState<DealerPoolViewTab>('pool');
+  const [adminStatusTab, setAdminStatusTab] = useState<AdminPoolFilterTab>('all');
+
   // Active Search, Price Range Filter & Sort
   const [searchQuery, setSearchQuery] = useState('');
   const [minPrice, setMinPrice] = useState('');
@@ -84,11 +97,13 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
   const [formOpen, setFormOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<PoolProduct | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isModerating, setIsModerating] = useState(false);
 
   useEffect(() => {
     setIsLoading(true);
     setLoadError(null);
     const unsub = subscribePoolProducts(
+      { isSuperAdmin, currentUid },
       (list) => {
         setProducts(list);
         setIsLoading(false);
@@ -103,7 +118,7 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
       }
     );
     return () => unsub();
-  }, []);
+  }, [currentUid, isSuperAdmin]);
 
   const userContext: PoolUserContext = useMemo(
     () => ({
@@ -129,27 +144,68 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
     [currentUid, dealerCity, dealerId, dealerName, dealerPhone, isSuperAdmin]
   );
 
-  const filteredProducts = useMemo(
-    () =>
-      filterAndSortPoolProducts(products, {
+  const counts = useMemo(() => {
+    let approved = 0;
+    let pending = 0;
+    let rejected = 0;
+    let mine = 0;
+    let myPending = 0;
+    for (const p of products) {
+      if (p.approvalStatus === 'approved') approved += 1;
+      else if (p.approvalStatus === 'pending') pending += 1;
+      else if (p.approvalStatus === 'rejected') rejected += 1;
+
+      if (p.ownerUid === currentUid) {
+        mine += 1;
+        if (p.approvalStatus === 'pending') myPending += 1;
+      }
+    }
+    return { approved, pending, rejected, mine, myPending };
+  }, [currentUid, products]);
+
+  const filteredProducts = useMemo(() => {
+    if (isSuperAdmin) {
+      return filterAndSortPoolProducts(products, {
         search: searchQuery,
         minPrice,
         maxPrice,
         sort: sortBy,
-      }),
-    [maxPrice, minPrice, products, searchQuery, sortBy]
-  );
+        approvalStatus: adminStatusTab,
+      });
+    }
+
+    if (dealerTab === 'mine') {
+      return filterAndSortPoolProducts(products, {
+        search: searchQuery,
+        minPrice,
+        maxPrice,
+        sort: sortBy,
+        ownerUid: currentUid,
+        approvalStatus: 'all',
+      });
+    }
+
+    return filterAndSortPoolProducts(products, {
+      search: searchQuery,
+      minPrice,
+      maxPrice,
+      sort: sortBy,
+      approvalStatus: 'approved',
+    });
+  }, [adminStatusTab, currentUid, dealerTab, isSuperAdmin, maxPrice, minPrice, products, searchQuery, sortBy]);
 
   const selectedProduct = useMemo(
     () => products.find((p) => p.productId === selectedProductId) ?? null,
     [products, selectedProductId]
   );
 
-  const hasActiveFilters = Boolean(searchQuery.trim() || minPrice.trim() || maxPrice.trim() || sortBy !== 'newest');
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() || minPrice.trim() || maxPrice.trim() || sortBy !== 'newest'
+  );
 
   const flashNotice = (msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => setNotice(null), 4000);
+    window.setTimeout(() => setNotice(null), 5000);
   };
 
   const handleClearFilters = () => {
@@ -183,6 +239,32 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
     }
   };
 
+  const handleApprove = async (product: PoolProduct) => {
+    if (!isSuperAdmin) return;
+    setIsModerating(true);
+    try {
+      await approvePoolProduct(currentUid, adminEmail, product);
+      flashNotice(`${product.brand} ${product.model} onaylandı ve tüm bayilerin ortak havuzunda yayınlandı.`);
+    } catch {
+      setLoadError('Ürün onaylanamadı. Yönetici oturumunuzu kontrol edin.');
+    } finally {
+      setIsModerating(false);
+    }
+  };
+
+  const handleReject = async (product: PoolProduct, reason: string) => {
+    if (!isSuperAdmin) return;
+    setIsModerating(true);
+    try {
+      await rejectPoolProduct(currentUid, adminEmail, product, reason);
+      flashNotice(`${product.brand} ${product.model} ilanı reddedildi.`);
+    } catch {
+      setLoadError('Ürün reddedilemedi. Yönetici oturumunuzu kontrol edin.');
+    } finally {
+      setIsModerating(false);
+    }
+  };
+
   return (
     <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-5 pb-14 space-y-4">
       {/* Top Corporate Blue Banner + Primary Share CTA */}
@@ -196,7 +278,11 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
               Ortak Cihaz Havuzu
             </h2>
             <p className="text-xs text-blue-100 truncate">
-              Türkiye geneli Cadde GSM bayilerinin canlı cihaz paylaşımları · {products.length} aktif ilan
+              {counts.approved} onaylı aktif ilan
+              {isSuperAdmin && counts.pending > 0 ? ` · ${counts.pending} onay bekliyor` : ''}
+              {!isSuperAdmin && counts.myPending > 0
+                ? ` · ${counts.myPending} ilanınız yönetici onayında`
+                : ''}
             </p>
           </div>
         </div>
@@ -217,6 +303,92 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
           </span>
         )}
       </section>
+
+      {/* Role-Aware View / Approval Filter Tabs */}
+      {isSuperAdmin ? (
+        <div
+          role="tablist"
+          aria-label="Yönetici havuz onay filtreleri"
+          className="flex items-center gap-2 overflow-x-auto pb-0.5"
+        >
+          {(
+            [
+              { id: 'all', label: `Tümü (${products.length})`, urgent: false },
+              {
+                id: 'pending',
+                label: `Onay Bekleyenler (${counts.pending})`,
+                urgent: counts.pending > 0,
+              },
+              { id: 'approved', label: `Yayında (${counts.approved})`, urgent: false },
+              { id: 'rejected', label: `Reddedilenler (${counts.rejected})`, urgent: false },
+            ] as const
+          ).map((t) => {
+            const active = adminStatusTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setAdminStatusTab(t.id)}
+                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-extrabold whitespace-nowrap transition shrink-0 ${
+                  active
+                    ? 'bg-blue-700 text-white shadow-xs'
+                    : t.urgent
+                      ? 'bg-amber-100 text-amber-950 border border-amber-300 hover:bg-amber-200'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div
+          role="tablist"
+          aria-label="Ortak havuz görünüm sekmeleri"
+          className="flex items-center gap-2 overflow-x-auto pb-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={dealerTab === 'pool'}
+            onClick={() => setDealerTab('pool')}
+            className={`min-h-[40px] px-4 rounded-xl text-xs font-extrabold whitespace-nowrap transition shrink-0 ${
+              dealerTab === 'pool'
+                ? 'bg-blue-700 text-white shadow-xs'
+                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            Ortak Havuz ({counts.approved})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={dealerTab === 'mine'}
+            onClick={() => setDealerTab('mine')}
+            className={`min-h-[40px] px-4 rounded-xl text-xs font-extrabold whitespace-nowrap inline-flex items-center gap-1.5 transition shrink-0 ${
+              dealerTab === 'mine'
+                ? 'bg-blue-700 text-white shadow-xs'
+                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            Benim İlanlarım ({counts.mine})
+            {counts.myPending > 0 && (
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
+                  dealerTab === 'mine'
+                    ? 'bg-amber-300 text-amber-950'
+                    : 'bg-amber-100 text-amber-900'
+                }`}
+              >
+                {counts.myPending} Onayda
+              </span>
+            )}
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div
@@ -369,25 +541,31 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
             <Smartphone className="w-7 h-7" />
           </div>
           <h3 className="text-base font-extrabold text-slate-900">
-            {products.length === 0
-              ? 'Ortak cihaz havuzunda henüz ürün yok'
-              : 'Arama kriterlerinize uygun cihaz bulunamadı'}
+            {hasActiveFilters
+              ? 'Arama kriterlerinize uygun cihaz bulunamadı'
+              : !isSuperAdmin && dealerTab === 'mine'
+                ? 'Henüz paylaştığınız bir cihaz yok'
+                : isSuperAdmin && adminStatusTab === 'pending'
+                  ? 'Onay bekleyen ürün bulunmuyor'
+                  : 'Ortak cihaz havuzunda henüz onaylı ürün yok'}
           </h3>
           <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-            {products.length === 0
-              ? canCreate
-                ? 'İlk cihazı paylaşarak Türkiye genelindeki bayilerin canlı olarak görmesini sağlayabilirsiniz.'
-                : 'Yetkili bayiler yeni cihaz paylaştığında burada gerçek zamanlı olarak listelenecektir.'
-              : 'Farklı bir marka, model veya fiyat aralığı deneyebilirsiniz.'}
+            {hasActiveFilters
+              ? 'Farklı bir marka, model veya fiyat aralığı deneyebilirsiniz.'
+              : canCreate
+                ? isSuperAdmin
+                  ? 'Yeni cihaz paylaşabilir veya bayilerin gönderdiği ilanları yönetici panelinden onaylayabilirsiniz.'
+                  : 'ÜRÜN PAYLAŞ butonuyla fotoğraf ekleyip yeni ilan gönderebilirsiniz. İlanlarınız yönetici onayından sonra tüm bayilere açılır.'
+                : 'Yetkili bayilerin paylaşımları yönetici onayından sonra burada gerçek zamanlı olarak listelenecektir.'}
           </p>
-          {products.length === 0 && canCreate && (
+          {!hasActiveFilters && canCreate && (
             <button
               type="button"
               onClick={handleOpenCreate}
               className="mt-2 min-h-[44px] px-5 rounded-xl bg-blue-700 text-white text-xs font-extrabold hover:bg-blue-800 inline-flex items-center gap-1.5 transition"
             >
               <Plus className="w-4 h-4" />
-              İlk Ürünü Paylaş
+              Ürün Paylaş
             </button>
           )}
         </section>
@@ -432,11 +610,25 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
                     </span>
                   )}
 
-                  {isOwn && (
-                    <span className="absolute bottom-2 left-2.5 px-2 py-0.5 rounded-md bg-blue-700/90 text-white text-[10px] font-bold">
-                      Sizin İlanınız
-                    </span>
-                  )}
+                  <div className="absolute bottom-2 left-2.5 right-2.5 flex flex-wrap items-center gap-1.5">
+                    {item.approvalStatus === 'pending' && (
+                      <span className="px-2 py-0.5 rounded-md bg-amber-500 text-white text-[10px] font-extrabold inline-flex items-center gap-1 shadow-xs">
+                        <Clock className="w-3 h-3" />
+                        Onay Bekliyor
+                      </span>
+                    )}
+                    {item.approvalStatus === 'rejected' && (
+                      <span className="px-2 py-0.5 rounded-md bg-red-600 text-white text-[10px] font-extrabold inline-flex items-center gap-1 shadow-xs">
+                        <XCircle className="w-3 h-3" />
+                        Reddedildi
+                      </span>
+                    )}
+                    {isOwn && (
+                      <span className="px-2 py-0.5 rounded-md bg-blue-700/90 text-white text-[10px] font-bold">
+                        Sizin İlanınız
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* Card Details */}
@@ -487,10 +679,14 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
         canManage={
           selectedProduct ? canUserManagePoolProduct(userContext, selectedProduct) : false
         }
+        isSuperAdmin={isSuperAdmin}
         isDeleting={isDeleting}
+        isModerating={isModerating}
         onClose={() => setSelectedProductId(null)}
         onEdit={handleOpenEdit}
         onDelete={handleDelete}
+        onApprove={isSuperAdmin ? handleApprove : undefined}
+        onReject={isSuperAdmin ? handleReject : undefined}
       />
 
       {/* Create / Edit Modal */}
@@ -502,7 +698,12 @@ export const OrtakCihazHavuzuView: React.FC<OrtakCihazHavuzuViewProps> = ({
           setFormOpen(false);
           setEditingProduct(null);
         }}
-        onSaved={(msg) => flashNotice(msg)}
+        onSaved={(msg) => {
+          flashNotice(msg);
+          if (!isSuperAdmin && !editingProduct) {
+            setDealerTab('mine');
+          }
+        }}
       />
     </main>
   );
