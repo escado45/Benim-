@@ -3,14 +3,17 @@ import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
   Cloud,
+  FileText,
   KeyRound,
   Lock,
   Mail,
+  MessageCircle,
   RefreshCw,
   Shield,
   ShieldAlert,
 } from 'lucide-react';
 import { CaddeGsmLogo } from './CaddeGsmLogo';
+import { KvkkModal } from './KvkkModal';
 import {
   mapFirebaseAuthError,
   reloadCurrentUser,
@@ -114,6 +117,7 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
   const [dealerError, setDealerError] = useState<string | null>(null);
   const [isDealerBusy, setIsDealerBusy] = useState(false);
   const [isGoogleBusy, setIsGoogleBusy] = useState(false);
+  const [showKvkkModal, setShowKvkkModal] = useState(false);
 
   useEffect(() => {
     if (!googleUser?.email) return;
@@ -802,10 +806,37 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
           </div>
         </main>
 
-        <footer className="text-center text-[11px] font-medium text-slate-400">
-          Cadde GSM · Yetkili Bayi Sistemi
+        <footer className="pt-2 text-center space-y-2.5">
+          <p className="text-[11px] font-semibold text-slate-500 leading-relaxed px-2">
+            Osman Gökdemir tarafından kişisel kullanım için tasarlanmıştır. Dağıtımı ve paylaşımı
+            yasaktır.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-[11px] font-bold">
+            <button
+              type="button"
+              onClick={() => setShowKvkkModal(true)}
+              className="inline-flex items-center gap-1 text-blue-700 hover:text-blue-900 hover:underline py-1 transition"
+            >
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+              KVKK Metni
+            </button>
+            <span className="text-slate-300" aria-hidden="true">
+              ·
+            </span>
+            <a
+              href="https://wa.me/905313885590"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-900 hover:underline py-1 transition"
+            >
+              <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+              WhatsApp Destek: 0531 388 55 90
+            </a>
+          </div>
         </footer>
       </div>
+
+      <KvkkModal isOpen={showKvkkModal} onClose={() => setShowKvkkModal(false)} />
     </div>
   );
 };
