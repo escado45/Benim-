@@ -169,6 +169,22 @@ service cloud.firestore {
       && data.createdAt is timestamp;
     }
 
+    function isValidRepairPhotoUrl(val) {
+      return val is string
+        && val.size() >= 11
+        && val.size() <= 220000
+        && (val[0:8] == 'https://' || val[0:11] == 'data:image/');
+    }
+
+    function isValidRepairPhotos(photos) {
+      return photos is list
+        && photos.size() <= 4
+        && (photos.size() < 1 || isValidRepairPhotoUrl(photos[0]))
+        && (photos.size() < 2 || isValidRepairPhotoUrl(photos[1]))
+        && (photos.size() < 3 || isValidRepairPhotoUrl(photos[2]))
+        && (photos.size() < 4 || isValidRepairPhotoUrl(photos[3]));
+    }
+
     function isValidRepair(data) {
       return data.keys().hasAll([
         'ownerId', 'customerName', 'phone', 'deviceModel', 'imei',
@@ -178,7 +194,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'ownerId', 'dealerId', 'customerName', 'phone', 'deviceModel', 'imei',
         'issue', 'estimatedPrice', 'deposit', 'status', 'notes',
-        'warrantyMonths', 'warrantyEndsAt', 'deliveredAt', 'createdAt', 'updatedAt'
+        'warrantyMonths', 'warrantyEndsAt', 'deliveredAt', 'photos', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerId)
       && isValidOptionalDealerId(data)
@@ -195,6 +211,7 @@ service cloud.firestore {
       && data.warrantyMonths in [0, 1, 3, 6, 9]
       && data.warrantyEndsAt is string && data.warrantyEndsAt.size() <= 40
       && data.deliveredAt is string && data.deliveredAt.size() <= 40
+      && (!('photos' in data) || isValidRepairPhotos(data.photos))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -523,10 +540,11 @@ service cloud.firestore {
         && (
           isSuperAdmin()
           || incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'deposit', 'warrantyEndsAt', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['photos', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly([
             'customerName', 'phone', 'deviceModel', 'imei', 'issue',
             'estimatedPrice', 'deposit', 'status', 'notes',
-            'warrantyMonths', 'warrantyEndsAt', 'deliveredAt', 'updatedAt'
+            'warrantyMonths', 'warrantyEndsAt', 'deliveredAt', 'photos', 'updatedAt'
           ])
         );
       allow delete: if isValidId(repairId)

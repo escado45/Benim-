@@ -15,6 +15,7 @@ import {
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../firebase';
 import { createEmptyShopData } from '../utils/accountIsolation';
+import { normalizeRepairPhotoList } from '../utils/repairPhotos';
 import { calculateWarrantyEndDate } from '../utils/shopLogic';
 import type {
   AccessoryItem,
@@ -64,6 +65,9 @@ export function normalizeRepairTicket(raw: RepairTicket): RepairTicket {
         ? raw.updatedAt || raw.createdAt || ''
         : '';
 
+  const hasPhotosField = Array.isArray(raw.photos);
+  const normalizedPhotos = hasPhotosField ? normalizeRepairPhotoList(raw.photos) : undefined;
+
   return {
     ...raw,
     customerName: typeof raw.customerName === 'string' ? raw.customerName : '',
@@ -75,6 +79,7 @@ export function normalizeRepairTicket(raw: RepairTicket): RepairTicket {
     warrantyMonths: validMonths,
     warrantyEndsAt,
     deliveredAt,
+    ...(hasPhotosField ? { photos: normalizedPhotos } : {}),
   };
 }
 
@@ -168,7 +173,7 @@ export async function fetchAllFromFirestore(uid: string): Promise<ShopDataState>
   };
 
   const [repairs, accessories, devices, credits, cashEntries] = await Promise.all([
-    fetchCollection<RepairTicket>('repairs'),
+    fetchCollection<RepairTicket>('repairs', 300),
     fetchCollection<AccessoryItem>('accessories'),
     fetchCollection<DeviceItem>('devices'),
     fetchCollection<CreditRecord>('credits'),
@@ -232,7 +237,7 @@ export function subscribeToFirestoreShopData(
     unsubs.push(unsub);
   };
 
-  attach('repairs', 'repairs', normalizeRepairTicket);
+  attach('repairs', 'repairs', normalizeRepairTicket, 300);
   attach('accessories', 'accessories');
   attach('devices', 'devices');
   attach('credits', 'credits');
@@ -262,6 +267,7 @@ export async function createRepairInFirestore(ticket: RepairTicket): Promise<voi
       warrantyMonths: ticket.warrantyMonths,
       warrantyEndsAt: ticket.warrantyEndsAt,
       deliveredAt: ticket.deliveredAt ?? '',
+      photos: normalizeRepairPhotoList(ticket.photos ?? []),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -275,7 +281,7 @@ export async function createRepairInFirestore(ticket: RepairTicket): Promise<voi
 export async function updateRepairInFirestore(ticket: RepairTicket): Promise<void> {
   const path = `repairs/${ticket.id}`;
   try {
-    await updateDoc(doc(db, 'repairs', ticket.id), {
+    const patch: Record<string, unknown> = {
       customerName: ticket.customerName,
       phone: ticket.phone,
       deviceModel: ticket.deviceModel,
@@ -288,6 +294,25 @@ export async function updateRepairInFirestore(ticket: RepairTicket): Promise<voi
       warrantyMonths: ticket.warrantyMonths,
       warrantyEndsAt: ticket.warrantyEndsAt,
       deliveredAt: ticket.deliveredAt ?? '',
+      updatedAt: serverTimestamp(),
+    };
+    if (ticket.photos !== undefined) {
+      patch.photos = normalizeRepairPhotoList(ticket.photos);
+    }
+    await updateDoc(doc(db, 'repairs', ticket.id), patch);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateRepairPhotosInFirestore(
+  id: string,
+  photos: string[]
+): Promise<void> {
+  const path = `repairs/${id}`;
+  try {
+    await updateDoc(doc(db, 'repairs', id), {
+      photos: normalizeRepairPhotoList(photos),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

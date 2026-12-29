@@ -29,7 +29,8 @@ import {
   validateRepairInput,
   type RepairGroupFilter,
 } from '../../utils/shopLogic';
-import { compressImageFile } from '../../utils/photoStore';
+import { compressRepairPhotoDataUrl } from '../../services/repairPhotoService';
+import { resolveRepairPhotosForTicket } from '../../utils/repairPhotos';
 import type { RepairTicket, WarrantyMonths } from '../../types/shop';
 
 interface TeknikServisViewProps {
@@ -130,7 +131,7 @@ export const TeknikServisView: React.FC<TeknikServisViewProps> = ({
     return repairs.map((ticket) => ({
       ticket,
       warranty: getWarrantyStatus(ticket, now),
-      photos: repairPhotos[ticket.id] ?? [],
+      photos: resolveRepairPhotosForTicket(ticket, repairPhotos),
     }));
   }, [repairs, repairPhotos]);
 
@@ -177,7 +178,7 @@ export const TeknikServisView: React.FC<TeknikServisViewProps> = ({
     setIssue(ticket.issue);
     setFee(ticket.estimatedPrice > 0 ? String(ticket.estimatedPrice) : '');
     setWarrantyMonths(ticket.warrantyMonths);
-    setPhotos(repairPhotos[ticket.id] ?? []);
+    setPhotos(resolveRepairPhotosForTicket(ticket, repairPhotos));
     setIsCameraOpen(false);
     setFormError(null);
     setIsModalOpen(true);
@@ -207,7 +208,7 @@ export const TeknikServisView: React.FC<TeknikServisViewProps> = ({
       const compressed: string[] = [];
       for (const file of selected) {
         if (!file.type.startsWith('image/')) continue;
-        const dataUrl = await compressImageFile(file, 640);
+        const dataUrl = await compressRepairPhotoDataUrl(file);
         compressed.push(dataUrl);
       }
       if (compressed.length > 0) {
@@ -222,8 +223,16 @@ export const TeknikServisView: React.FC<TeknikServisViewProps> = ({
   };
 
   const handleCameraPhotoCaptured = (dataUrl: string) => {
-    setPhotos((prev) => [...prev, dataUrl].slice(0, 4));
-    setIsCameraOpen(false);
+    void (async () => {
+      try {
+        const compressed = await compressRepairPhotoDataUrl(dataUrl);
+        setPhotos((prev) => [...prev, compressed].slice(0, 4));
+      } catch {
+        setPhotos((prev) => [...prev, dataUrl].slice(0, 4));
+      } finally {
+        setIsCameraOpen(false);
+      }
+    })();
   };
 
   const removeDraftPhoto = (idx: number) => {
@@ -567,7 +576,9 @@ export const TeknikServisView: React.FC<TeknikServisViewProps> = ({
                   {isDeleting ? (
                     <div className="flex items-center gap-1.5 w-full justify-end">
                       <span className="text-[11px] font-semibold text-slate-700 mr-auto">
-                        Kayıt silinsin mi?
+                        {ticketPhotos.length > 0
+                          ? 'Kayıt ve fotoğraflar silinsin mi?'
+                          : 'Kayıt silinsin mi?'}
                       </span>
                       <button
                         type="button"
@@ -880,7 +891,13 @@ export const TeknikServisView: React.FC<TeknikServisViewProps> = ({
                   : 'bg-blue-700 hover:bg-blue-800'
               }`}
             >
-              {editingTicket ? 'Değişiklikleri Kaydet' : 'Kaydı Kaydet'}
+              {isSubmitting
+                ? photos.length > 0
+                  ? 'Buluta Yedekleniyor...'
+                  : 'Kaydediliyor...'
+                : editingTicket
+                  ? 'Değişiklikleri Kaydet'
+                  : 'Kaydı Kaydet'}
             </button>
           </div>
         </form>

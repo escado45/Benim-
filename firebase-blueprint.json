@@ -316,6 +316,14 @@
           "type": "string",
           "maxLength": 40
         },
+        "photos": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "maxLength": 220000
+          }
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

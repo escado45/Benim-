@@ -62,6 +62,7 @@ export interface RepairTicket {
   warrantyMonths: WarrantyMonths;
   warrantyEndsAt: string;
   deliveredAt: string;
+  photos?: string[];
   createdAt: string;
   updatedAt: string;
 }

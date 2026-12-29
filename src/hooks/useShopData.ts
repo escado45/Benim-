@@ -22,9 +22,15 @@ import {
   updateCreditPaymentInFirestore,
   updateDeviceStatusInFirestore,
   updateRepairInFirestore,
+  updateRepairPhotosInFirestore,
   updateRepairStatusInFirestore,
   updateSharedDeviceStatusInFirestore,
 } from '../services/shopStore';
+import {
+  compressRepairPhotoDataUrl,
+  deleteRepairPhotosFromStorage,
+  uploadRepairPhotosToCloud,
+} from '../services/repairPhotoService';
 import { syncGmailVault } from '../services/dealerNetworkApi';
 import {
   buildAccountStorageScope,
@@ -48,7 +54,17 @@ import {
   removeRepairPhotos,
   saveAccessoryPhoto,
   saveRepairPhotos,
+  syncRepairPhotosCache,
 } from '../utils/photoStore';
+import {
+  attachMissingLocalPhotosToTickets,
+  findLegacyTicketsNeedingPhotoBackfill,
+  getRemovedStoragePhotoUrls,
+  isInlineDataImageUrl,
+  mergeRepairPhotosIntoLocalMap,
+  normalizeRepairPhotoList,
+  resolveRepairPhotosForTicket,
+} from '../utils/repairPhotos';
 import { mapGoogleAuthError, rememberGmail } from '../utils/runtimeEnv';
 import type {
   AccessoryCategory,
@@ -133,6 +149,7 @@ export function useShopData(
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const dataRef = useRef<ShopDataState>(data);
+  const repairPhotosRef = useRef<Record<string, string[]>>(repairPhotos);
   const deletedIdsRef = useRef<Record<string, string>>(
     accountScope ? loadScopedDeletedIds(accountScope) : {}
   );
@@ -142,6 +159,25 @@ export function useShopData(
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
+
+  useEffect(() => {
+    repairPhotosRef.current = repairPhotos;
+  }, [repairPhotos]);
+
+  const hydrateRepairPhotosFromTickets = useCallback(
+    (tickets: RepairTicket[], deletedIds: Record<string, string> = {}) => {
+      if (!accountScope) return;
+      const mergedMap = mergeRepairPhotosIntoLocalMap(
+        tickets,
+        repairPhotosRef.current,
+        deletedIds
+      );
+      repairPhotosRef.current = mergedMap;
+      setRepairPhotos(mergedMap);
+      syncRepairPhotosCache(accountScope, mergedMap);
+    },
+    [accountScope]
+  );
 
   const showNotice = useCallback((msg: string) => {
     setStatusMessage(msg);
@@ -159,7 +195,11 @@ export function useShopData(
       if (vaultSyncInFlightRef.current) return false;
       vaultSyncInFlightRef.current = true;
       try {
-        const localData = overrideData ?? dataRef.current;
+        const rawLocal = overrideData ?? dataRef.current;
+        const localData: ShopDataState = {
+          ...rawLocal,
+          repairs: attachMissingLocalPhotosToTickets(rawLocal.repairs, repairPhotosRef.current),
+        };
         const localDeleted = overrideDeleted ?? deletedIdsRef.current;
         const res = await syncGmailVault(sessionToken, localData, localDeleted);
         if (!res || !res.ok || !res.data) return false;
@@ -171,7 +211,7 @@ export function useShopData(
         const mergedDeleted = mergeDeletedTombstones(res.deletedIds, deletedIdsRef.current);
         const plan = buildOfflineToCloudMergePlan(
           normalizedRemote,
-          dataRef.current,
+          localData,
           activeOwnerId,
           res.deletedIds,
           mergedDeleted
@@ -182,6 +222,7 @@ export function useShopData(
         dataRef.current = plan.merged;
         setData(plan.merged);
         saveScopedLocalShopData(accountScope, plan.merged);
+        hydrateRepairPhotosFromTickets(plan.merged.repairs, plan.mergedDeletedIds);
         setIsServerVaultSynced(true);
         setLastSyncedAt(res.updatedAt || new Date().toISOString());
         return true;
@@ -191,7 +232,7 @@ export function useShopData(
         vaultSyncInFlightRef.current = false;
       }
     },
-    [accountScope, activeOwnerId, sessionToken]
+    [accountScope, activeOwnerId, hydrateRepairPhotosFromTickets, sessionToken]
   );
 
   const scheduleServerVaultPush = useCallback(() => {
@@ -254,17 +295,91 @@ export function useShopData(
     [accountScope, scheduleServerVaultPush]
   );
 
+  const prepareRepairForCloudWrite = useCallback(
+    async (ticket: RepairTicket, ownerUid: string): Promise<RepairTicket> => {
+      const resolvedPhotos = resolveRepairPhotosForTicket(ticket, repairPhotosRef.current);
+      if (resolvedPhotos.length === 0) {
+        return ticket.photos !== undefined ? { ...ticket, photos: [] } : ticket;
+      }
+      const needsUpload = resolvedPhotos.some((p) => isInlineDataImageUrl(p));
+      if (!needsUpload) {
+        return { ...ticket, photos: resolvedPhotos };
+      }
+      const uploaded = await uploadRepairPhotosToCloud(ownerUid, ticket.id, resolvedPhotos);
+      return { ...ticket, photos: uploaded.urls };
+    },
+    []
+  );
+
+  const backfillLegacyRepairPhotos = useCallback(
+    async (tickets: RepairTicket[], ownerUid: string) => {
+      if (!accountScope || !ownerUid || ownerUid.startsWith('local_')) return;
+      const pending = findLegacyTicketsNeedingPhotoBackfill(tickets, repairPhotosRef.current);
+      if (pending.length === 0) return;
+
+      for (const entry of pending) {
+        try {
+          const uploaded = await uploadRepairPhotosToCloud(ownerUid, entry.ticketId, entry.photos);
+          if (uploaded.urls.length === 0) continue;
+          await updateRepairPhotosInFirestore(entry.ticketId, uploaded.urls);
+          const nextMap = saveRepairPhotos(accountScope, entry.ticketId, uploaded.urls);
+          repairPhotosRef.current = nextMap;
+          setRepairPhotos(nextMap);
+          setData((prev) => {
+            const next: ShopDataState = {
+              ...prev,
+              repairs: prev.repairs.map((r) =>
+                r.id === entry.ticketId ? { ...r, photos: uploaded.urls } : r
+              ),
+            };
+            dataRef.current = next;
+            saveScopedLocalShopData(accountScope, next);
+            return next;
+          });
+        } catch {
+          // Will retry automatically on next sync without losing local photos
+        }
+      }
+    },
+    [accountScope]
+  );
+
   const applyPendingFirestorePlan = useCallback(
-    async (plan: ReturnType<typeof buildOfflineToCloudMergePlan>) => {
+    async (
+      plan: ReturnType<typeof buildOfflineToCloudMergePlan>,
+      ownerUid: string
+    ): Promise<Map<string, string[]>> => {
+      const uploadedRepairPhotos = new Map<string, string[]>();
       const tasks: Promise<void>[] = [];
-      for (const r of plan.pendingUpload.repairs) tasks.push(createRepairInFirestore(r));
+
+      for (const r of plan.pendingUpload.repairs) {
+        tasks.push(
+          (async () => {
+            const ready = await prepareRepairForCloudWrite(r, ownerUid);
+            if (Array.isArray(ready.photos) && ready.photos.length > 0) {
+              uploadedRepairPhotos.set(ready.id, ready.photos);
+            }
+            await createRepairInFirestore(ready);
+          })()
+        );
+      }
       for (const a of plan.pendingUpload.accessories) tasks.push(createAccessoryInFirestore(a));
       for (const d of plan.pendingUpload.devices) tasks.push(createDeviceInFirestore(d));
       for (const s of plan.pendingUpload.sharedDevices) tasks.push(createSharedDeviceInFirestore(s));
       for (const c of plan.pendingUpload.credits) tasks.push(createCreditInFirestore(c));
       for (const e of plan.pendingUpload.cashEntries) tasks.push(createCashEntryInFirestore(e));
 
-      for (const r of plan.pendingUpdates.repairs) tasks.push(updateRepairInFirestore(r));
+      for (const r of plan.pendingUpdates.repairs) {
+        tasks.push(
+          (async () => {
+            const ready = await prepareRepairForCloudWrite(r, ownerUid);
+            if (Array.isArray(ready.photos)) {
+              uploadedRepairPhotos.set(ready.id, ready.photos);
+            }
+            await updateRepairInFirestore(ready);
+          })()
+        );
+      }
       for (const a of plan.pendingUpdates.accessories)
         tasks.push(updateAccessoryStockInFirestore(a.id, a.stock));
       for (const d of plan.pendingUpdates.devices)
@@ -287,8 +402,9 @@ export function useShopData(
       if (tasks.length > 0) {
         await Promise.allSettled(tasks);
       }
+      return uploadedRepairPhotos;
     },
-    []
+    [prepareRepairForCloudWrite]
   );
 
   // Listen to Firebase Auth state
@@ -319,11 +435,13 @@ export function useShopData(
 
     const localVault = loadScopedLocalShopData(accountScope);
     const localDeleted = loadScopedDeletedIds(accountScope);
+    const initialRepairPhotos = loadRepairPhotos(accountScope);
     dataRef.current = localVault;
     deletedIdsRef.current = localDeleted;
+    repairPhotosRef.current = initialRepairPhotos;
     setData(localVault);
     setAccessoryPhotos(loadAccessoryPhotos(accountScope));
-    setRepairPhotos(loadRepairPhotos(accountScope));
+    setRepairPhotos(initialRepairPhotos);
 
     let cancelled = false;
     let unsubFirestore: (() => void) | null = null;
@@ -340,33 +458,74 @@ export function useShopData(
         try {
           const cloudData = await fetchAllFromFirestore(user.uid);
           if (cancelled) return;
+          const localWithPhotos: ShopDataState = {
+            ...dataRef.current,
+            repairs: attachMissingLocalPhotosToTickets(
+              dataRef.current.repairs,
+              repairPhotosRef.current
+            ),
+          };
           const plan = buildOfflineToCloudMergePlan(
             cloudData,
-            dataRef.current,
+            localWithPhotos,
             user.uid,
             {},
             deletedIdsRef.current
           );
-          await applyPendingFirestorePlan(plan);
+          const uploadedMap = await applyPendingFirestorePlan(plan, user.uid);
           if (cancelled) return;
+
+          const mergedRepairs = plan.merged.repairs.map((r) =>
+            uploadedMap.has(r.id) ? { ...r, photos: uploadedMap.get(r.id) } : r
+          );
+          const mergedState: ShopDataState = {
+            ...plan.merged,
+            repairs: mergedRepairs,
+          };
 
           deletedIdsRef.current = plan.mergedDeletedIds;
           saveScopedDeletedIds(accountScope, plan.mergedDeletedIds);
-          dataRef.current = plan.merged;
-          setData(plan.merged);
-          saveScopedLocalShopData(accountScope, plan.merged);
+          dataRef.current = mergedState;
+          setData(mergedState);
+          saveScopedLocalShopData(accountScope, mergedState);
+          hydrateRepairPhotosFromTickets(mergedRepairs, plan.mergedDeletedIds);
           setLastSyncedAt(new Date().toISOString());
+
+          // Automatically back up any legacy local-only repair photos to cloud
+          void backfillLegacyRepairPhotos(cloudData.repairs, user.uid);
 
           unsubFirestore = subscribeToFirestoreShopData(
             user.uid,
             (key, items) => {
               if (cancelled) return;
-              setData((prev) => {
-                const next: ShopDataState = { ...prev, [key]: items };
-                dataRef.current = next;
-                saveScopedLocalShopData(accountScope, next);
-                return next;
-              });
+              if (key === 'repairs') {
+                const incomingRepairs = items as RepairTicket[];
+                const incomingIds = new Set(incomingRepairs.map((r) => r.id));
+                const remoteDeletedMap: Record<string, string> = { ...deletedIdsRef.current };
+                for (const prevTicket of dataRef.current.repairs) {
+                  if (!incomingIds.has(prevTicket.id)) {
+                    remoteDeletedMap[prevTicket.id] = new Date().toISOString();
+                  }
+                }
+                const hydratedRepairs = attachMissingLocalPhotosToTickets(
+                  incomingRepairs,
+                  repairPhotosRef.current
+                );
+                setData((prev) => {
+                  const next: ShopDataState = { ...prev, repairs: hydratedRepairs };
+                  dataRef.current = next;
+                  saveScopedLocalShopData(accountScope, next);
+                  return next;
+                });
+                hydrateRepairPhotosFromTickets(incomingRepairs, remoteDeletedMap);
+              } else {
+                setData((prev) => {
+                  const next: ShopDataState = { ...prev, [key]: items };
+                  dataRef.current = next;
+                  saveScopedLocalShopData(accountScope, next);
+                  return next;
+                });
+              }
               setLastSyncedAt(new Date().toISOString());
               scheduleServerVaultPush();
             },
@@ -423,6 +582,8 @@ export function useShopData(
   }, [
     accountScope,
     applyPendingFirestorePlan,
+    backfillLegacyRepairPhotos,
+    hydrateRepairPhotosFromTickets,
     isCloudVerified,
     pushServerVaultNow,
     scheduleServerVaultPush,
@@ -443,19 +604,35 @@ export function useShopData(
 
       if (isCloudVerified && user) {
         const fresh = await fetchAllFromFirestore(user.uid);
+        const localWithPhotos: ShopDataState = {
+          ...dataRef.current,
+          repairs: attachMissingLocalPhotosToTickets(
+            dataRef.current.repairs,
+            repairPhotosRef.current
+          ),
+        };
         const plan = buildOfflineToCloudMergePlan(
           fresh,
-          dataRef.current,
+          localWithPhotos,
           user.uid,
           {},
           deletedIdsRef.current
         );
-        await applyPendingFirestorePlan(plan);
+        const uploadedMap = await applyPendingFirestorePlan(plan, user.uid);
+        const mergedRepairs = plan.merged.repairs.map((r) =>
+          uploadedMap.has(r.id) ? { ...r, photos: uploadedMap.get(r.id) } : r
+        );
+        const mergedState: ShopDataState = {
+          ...plan.merged,
+          repairs: mergedRepairs,
+        };
         deletedIdsRef.current = plan.mergedDeletedIds;
         saveScopedDeletedIds(accountScope, plan.mergedDeletedIds);
-        dataRef.current = plan.merged;
-        setData(plan.merged);
-        saveScopedLocalShopData(accountScope, plan.merged);
+        dataRef.current = mergedState;
+        setData(mergedState);
+        saveScopedLocalShopData(accountScope, mergedState);
+        hydrateRepairPhotosFromTickets(mergedRepairs, plan.mergedDeletedIds);
+        void backfillLegacyRepairPhotos(fresh.repairs, user.uid);
         setLastSyncedAt(new Date().toISOString());
         syncedAny = true;
       }
@@ -477,6 +654,8 @@ export function useShopData(
   }, [
     accountScope,
     applyPendingFirestorePlan,
+    backfillLegacyRepairPhotos,
+    hydrateRepairPhotosFromTickets,
     isCloudVerified,
     pushServerVaultNow,
     sessionToken,
@@ -738,6 +917,21 @@ export function useShopData(
       const fee = Math.max(0, Math.round(Number.isFinite(input.fee) ? input.fee : 0));
       const warrantyEndsAt = calculateWarrantyEndDate(now, input.warrantyMonths);
       const ticketId = generateRecordId('rep');
+
+      const rawPhotos = normalizeRepairPhotoList(input.photos);
+      const preparedPhotos: string[] = [];
+      for (const p of rawPhotos) {
+        if (isInlineDataImageUrl(p)) {
+          try {
+            preparedPhotos.push(await compressRepairPhotoDataUrl(p));
+          } catch {
+            preparedPhotos.push(p);
+          }
+        } else {
+          preparedPhotos.push(p);
+        }
+      }
+
       const ticket: RepairTicket = {
         id: ticketId,
         ownerId: activeOwnerId,
@@ -754,6 +948,7 @@ export function useShopData(
         warrantyMonths: input.warrantyMonths,
         warrantyEndsAt,
         deliveredAt: '',
+        photos: preparedPhotos,
         createdAt: now,
         updatedAt: now,
       };
@@ -779,8 +974,10 @@ export function useShopData(
       if (autoCredit) {
         clearDeletedTombstone(autoCredit.id);
       }
-      if (input.photos.length > 0 && accountScope) {
-        setRepairPhotos(saveRepairPhotos(accountScope, ticket.id, input.photos));
+      if (preparedPhotos.length > 0 && accountScope) {
+        const nextPhotos = saveRepairPhotos(accountScope, ticket.id, preparedPhotos);
+        repairPhotosRef.current = nextPhotos;
+        setRepairPhotos(nextPhotos);
       }
 
       updateState((prev) => ({
@@ -791,8 +988,24 @@ export function useShopData(
           : prev.credits,
       }));
 
-      if (isCloudVerified) {
-        await createRepairInFirestore(ticket);
+      let finalTicket = ticket;
+      if (isCloudVerified && user) {
+        let cloudPhotos = preparedPhotos;
+        if (preparedPhotos.length > 0) {
+          const uploaded = await uploadRepairPhotosToCloud(user.uid, ticketId, preparedPhotos);
+          cloudPhotos = uploaded.urls;
+        }
+        finalTicket = { ...ticket, photos: cloudPhotos };
+        if (cloudPhotos.length > 0 && accountScope) {
+          const nextPhotos = saveRepairPhotos(accountScope, ticket.id, cloudPhotos);
+          repairPhotosRef.current = nextPhotos;
+          setRepairPhotos(nextPhotos);
+        }
+        updateState((prev) => ({
+          ...prev,
+          repairs: prev.repairs.map((r) => (r.id === ticketId ? finalTicket : r)),
+        }));
+        await createRepairInFirestore(finalTicket);
         if (autoCredit) {
           await createCreditInFirestore(autoCredit);
         }
@@ -800,12 +1013,25 @@ export function useShopData(
 
       showNotice(
         autoCredit
-          ? 'Servis kaydı oluşturuldu · Ücret Veresiye Defterine eklendi'
-          : 'Servis kaydı oluşturuldu'
+          ? preparedPhotos.length > 0
+            ? 'Servis kaydı ve fotoğraflar buluta yedeklendi · Ücret Veresiyeye eklendi'
+            : 'Servis kaydı oluşturuldu · Ücret Veresiye Defterine eklendi'
+          : preparedPhotos.length > 0
+            ? 'Servis kaydı ve fotoğraflar buluta yedeklendi'
+            : 'Servis kaydı oluşturuldu'
       );
-      return ticket;
+      return finalTicket;
     },
-    [accountScope, activeOwnerId, cleanDealerId, clearDeletedTombstone, isCloudVerified, showNotice, updateState]
+    [
+      accountScope,
+      activeOwnerId,
+      cleanDealerId,
+      clearDeletedTombstone,
+      isCloudVerified,
+      showNotice,
+      updateState,
+      user,
+    ]
   );
 
   const updateRepair = useCallback(
@@ -826,6 +1052,21 @@ export function useShopData(
       const warrantyEndsAt = calculateWarrantyEndDate(warrantyBaseIso, input.warrantyMonths);
       const isDelivered = existing.status === 'Teslim Edildi';
 
+      const previousPhotos = resolveRepairPhotosForTicket(existing, repairPhotosRef.current);
+      const rawPhotos = normalizeRepairPhotoList(input.photos);
+      const preparedPhotos: string[] = [];
+      for (const p of rawPhotos) {
+        if (isInlineDataImageUrl(p)) {
+          try {
+            preparedPhotos.push(await compressRepairPhotoDataUrl(p));
+          } catch {
+            preparedPhotos.push(p);
+          }
+        } else {
+          preparedPhotos.push(p);
+        }
+      }
+
       const updatedTicket: RepairTicket = {
         ...existing,
         customerName: input.customerName.trim(),
@@ -835,15 +1076,17 @@ export function useShopData(
         deposit: isDelivered ? fee : existing.deposit,
         warrantyMonths: input.warrantyMonths,
         warrantyEndsAt,
+        photos: preparedPhotos,
         updatedAt: now,
       };
 
       if (accountScope) {
-        if (input.photos.length > 0) {
-          setRepairPhotos(saveRepairPhotos(accountScope, existing.id, input.photos));
-        } else {
-          setRepairPhotos(removeRepairPhotos(accountScope, existing.id));
-        }
+        const nextPhotos =
+          preparedPhotos.length > 0
+            ? saveRepairPhotos(accountScope, existing.id, preparedPhotos)
+            : removeRepairPhotos(accountScope, existing.id);
+        repairPhotosRef.current = nextPhotos;
+        setRepairPhotos(nextPhotos);
       }
 
       const autoCreditId = getRepairAutoCreditId(existing.id);
@@ -962,18 +1205,47 @@ export function useShopData(
         };
       });
 
-      if (isCloudVerified) {
-        await updateRepairInFirestore(updatedTicket);
+      let finalUpdatedTicket = updatedTicket;
+      if (isCloudVerified && user) {
+        let cloudPhotos = preparedPhotos;
+        if (preparedPhotos.some((p) => isInlineDataImageUrl(p))) {
+          const uploaded = await uploadRepairPhotosToCloud(user.uid, existing.id, preparedPhotos);
+          cloudPhotos = uploaded.urls;
+        }
+        finalUpdatedTicket = { ...updatedTicket, photos: cloudPhotos };
+        if (accountScope) {
+          const nextPhotos =
+            cloudPhotos.length > 0
+              ? saveRepairPhotos(accountScope, existing.id, cloudPhotos)
+              : removeRepairPhotos(accountScope, existing.id);
+          repairPhotosRef.current = nextPhotos;
+          setRepairPhotos(nextPhotos);
+        }
+        updateState((prev) => ({
+          ...prev,
+          repairs: prev.repairs.map((r) => (r.id === existing.id ? finalUpdatedTicket : r)),
+        }));
+
+        await updateRepairInFirestore(finalUpdatedTicket);
         if (creditToCreate) await createCreditInFirestore(creditToCreate);
         if (creditToUpdate) await updateCreditInFirestore(creditToUpdate);
         if (creditIdToDelete) await deleteDocFromFirestore('credits', creditIdToDelete);
         if (cashToCreate) await createCashEntryInFirestore(cashToCreate);
         if (cashToUpdate) await updateCashEntryInFirestore(cashToUpdate);
         if (cashIdToDelete) await deleteDocFromFirestore('cash_entries', cashIdToDelete);
+
+        const removedStorageUrls = getRemovedStoragePhotoUrls(previousPhotos, cloudPhotos);
+        if (removedStorageUrls.length > 0) {
+          void deleteRepairPhotosFromStorage(removedStorageUrls);
+        }
       }
 
-      showNotice('Servis kaydı güncellendi');
-      return updatedTicket;
+      showNotice(
+        preparedPhotos.length > 0
+          ? 'Servis kaydı ve fotoğraflar buluta yedeklendi'
+          : 'Servis kaydı güncellendi'
+      );
+      return finalUpdatedTicket;
     },
     [
       accountScope,
@@ -984,6 +1256,7 @@ export function useShopData(
       recordDeletedTombstone,
       showNotice,
       updateState,
+      user,
     ]
   );
 
@@ -1147,13 +1420,16 @@ export function useShopData(
     async (id: string) => {
       const now = new Date().toISOString();
       const target = dataRef.current.repairs.find((r) => r.id === id);
+      const photosToDelete = resolveRepairPhotosForTicket(target, repairPhotosRef.current);
       const autoCreditId = getRepairAutoCreditId(id);
       const linkedCredit = dataRef.current.credits.find((c) => c.id === autoCreditId);
       const shouldDeleteAutoCredit =
         target?.status !== 'Teslim Edildi' && linkedCredit && linkedCredit.paidAmount === 0;
 
       if (accountScope) {
-        setRepairPhotos(removeRepairPhotos(accountScope, id));
+        const nextPhotos = removeRepairPhotos(accountScope, id);
+        repairPhotosRef.current = nextPhotos;
+        setRepairPhotos(nextPhotos);
       }
       recordDeletedTombstone(id, now);
       if (shouldDeleteAutoCredit) {
@@ -1169,11 +1445,16 @@ export function useShopData(
       }));
       if (isCloudVerified) {
         await deleteDocFromFirestore('repairs', id);
+        if (photosToDelete.length > 0) {
+          void deleteRepairPhotosFromStorage(photosToDelete);
+        }
         if (shouldDeleteAutoCredit) {
           await deleteDocFromFirestore('credits', autoCreditId);
         }
       }
-      showNotice('Servis kaydı silindi');
+      showNotice(
+        photosToDelete.length > 0 ? 'Servis kaydı ve fotoğrafları silindi' : 'Servis kaydı silindi'
+      );
     },
     [accountScope, isCloudVerified, recordDeletedTombstone, showNotice, updateState]
   );

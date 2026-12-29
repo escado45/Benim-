@@ -1,4 +1,5 @@
 import jsQR from 'jsqr';
+import { normalizeRepairPhotoList } from './repairPhotos';
 
 const PHOTO_STORAGE_PREFIX = 'cadde_gsm_accessory_photos_v2_';
 
@@ -65,9 +66,7 @@ export function loadRepairPhotos(accountScope: string): Record<string, string[]>
     const clean: Record<string, string[]> = {};
     for (const [k, v] of Object.entries(parsed)) {
       if (Array.isArray(v)) {
-        const imgs = v
-          .filter((item): item is string => typeof item === 'string' && item.startsWith('data:image/'))
-          .slice(0, 4);
+        const imgs = normalizeRepairPhotoList(v);
         if (imgs.length > 0) clean[k] = imgs;
       }
     }
@@ -84,9 +83,7 @@ export function saveRepairPhotos(
 ): Record<string, string[]> {
   if (!accountScope) return {};
   const current = loadRepairPhotos(accountScope);
-  const safePhotos = photos
-    .filter((p) => typeof p === 'string' && p.startsWith('data:image/'))
-    .slice(0, 4);
+  const safePhotos = normalizeRepairPhotoList(photos);
   const next = safePhotos.length > 0 ? { ...current, [id]: safePhotos } : current;
   if (typeof window !== 'undefined') {
     try {
@@ -99,6 +96,29 @@ export function saveRepairPhotos(
     }
   }
   return next;
+}
+
+export function syncRepairPhotosCache(
+  accountScope: string,
+  nextMap: Record<string, string[]>
+): Record<string, string[]> {
+  if (!accountScope) return {};
+  const clean: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(nextMap)) {
+    const imgs = normalizeRepairPhotoList(v);
+    if (imgs.length > 0) clean[k] = imgs;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(
+        `${REPAIR_PHOTOS_STORAGE_PREFIX}${accountScope}`,
+        JSON.stringify(clean)
+      );
+    } catch {
+      // Ignore storage quota overflow gracefully
+    }
+  }
+  return clean;
 }
 
 export function removeRepairPhotos(accountScope: string, id: string): Record<string, string[]> {
