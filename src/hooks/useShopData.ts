@@ -672,6 +672,40 @@ export function useShopData(
     [activeOwnerId, cleanDealerId, clearDeletedTombstone, isCloudVerified, updateState]
   );
 
+  const updateCashEntry = useCallback(
+    async (
+      existing: CashEntry,
+      input: {
+        type: CashType;
+        category: CashCategory;
+        description: string;
+        amount: number;
+        paymentMethod: PaymentMethod;
+      }
+    ) => {
+      const now = new Date().toISOString();
+      const updated: CashEntry = {
+        ...existing,
+        type: input.type,
+        category: input.category,
+        description: input.description.trim(),
+        amount: Math.round(input.amount),
+        paymentMethod: input.paymentMethod,
+        updatedAt: now,
+      };
+      updateState((prev) => ({
+        ...prev,
+        cashEntries: prev.cashEntries.map((e) => (e.id === existing.id ? updated : e)),
+      }));
+      if (isCloudVerified) {
+        await updateCashEntryInFirestore(updated);
+      }
+      showNotice('Kasa hareketi güncellendi');
+      return updated;
+    },
+    [isCloudVerified, showNotice, updateState]
+  );
+
   const deleteCashEntry = useCallback(
     async (id: string) => {
       recordDeletedTombstone(id);
@@ -1555,6 +1589,7 @@ export function useShopData(
     collectCreditPayment,
     deleteCredit,
     addCashEntry,
+    updateCashEntry,
     deleteCashEntry,
   };
 }

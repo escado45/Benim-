@@ -726,7 +726,10 @@ function CaddeGsmShell() {
           <KasaView
             entries={shop.data.cashEntries}
             onAddEntry={guardWrite(shop.addCashEntry)}
+            onUpdateEntry={guardWrite(shop.updateCashEntry)}
             onDeleteEntry={guardWrite(shop.deleteCashEntry)}
+            onRefresh={shop.refreshData}
+            isRefreshing={shop.isSyncing}
           />
         )}
       </div>

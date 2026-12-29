@@ -146,10 +146,11 @@ function sortByCreatedDesc<T extends { createdAt: string }>(items: T[]): T[] {
 
 export async function fetchAllFromFirestore(uid: string): Promise<ShopDataState> {
   const fetchCollection = async <T extends { id: string; createdAt: string; updatedAt: string }>(
-    colName: string
+    colName: string,
+    maxDocs = 100
   ): Promise<T[]> => {
     try {
-      const q = query(collection(db, colName), where('ownerId', '==', uid), limit(100));
+      const q = query(collection(db, colName), where('ownerId', '==', uid), limit(maxDocs));
       const snap = await getDocs(q);
       const list = snap.docs.map((d) => {
         const raw = d.data();
@@ -171,7 +172,7 @@ export async function fetchAllFromFirestore(uid: string): Promise<ShopDataState>
     fetchCollection<AccessoryItem>('accessories'),
     fetchCollection<DeviceItem>('devices'),
     fetchCollection<CreditRecord>('credits'),
-    fetchCollection<CashEntry>('cash_entries'),
+    fetchCollection<CashEntry>('cash_entries', 500),
   ]);
 
   return {
@@ -201,9 +202,10 @@ export function subscribeToFirestoreShopData(
   >(
     colName: string,
     stateKey: K,
-    transform?: (item: T) => T
+    transform?: (item: T) => T,
+    maxDocs = 100
   ) => {
-    const q = query(collection(db, colName), where('ownerId', '==', uid), limit(100));
+    const q = query(collection(db, colName), where('ownerId', '==', uid), limit(maxDocs));
     const unsub = onSnapshot(
       q,
       (snap) => {
@@ -234,7 +236,7 @@ export function subscribeToFirestoreShopData(
   attach('accessories', 'accessories');
   attach('devices', 'devices');
   attach('credits', 'credits');
-  attach('cash_entries', 'cashEntries');
+  attach('cash_entries', 'cashEntries', undefined, 500);
 
   return () => {
     for (const unsub of unsubs) {
