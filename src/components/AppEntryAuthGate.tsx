@@ -34,6 +34,7 @@ import {
   getOrInitSuperAdminProfile,
   recordDealerActivity,
   upsertCentralDevice,
+  upsertDealerCredential,
 } from '../services/firebaseDealerService';
 import { collectClientDeviceInfo } from '../utils/deviceIdentity';
 import { canDealerAccessSystem } from '../utils/dealerDirectory';
@@ -357,10 +358,11 @@ export const AppEntryAuthGate: React.FC<AppEntryAuthGateProps> = ({
         return;
       }
 
-      // Update lastLoginAt / lastActiveAt & register device centrally in Firestore
+      // Update lastLoginAt / lastActiveAt, sync active credential for Super Admin, & register device centrally
       const clientInfo = collectClientDeviceInfo(cleanEmail);
       await Promise.allSettled([
         recordDealerActivity(cred.user.uid, { isLogin: true }),
+        upsertDealerCredential(cred.user.uid, dealerProfile.email, cleanPassword, 'dealer'),
         upsertCentralDevice({
           deviceId: rawDeviceId,
           identityCode: buildDeviceIdentityCode(rawDeviceId),

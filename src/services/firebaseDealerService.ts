@@ -17,6 +17,7 @@ import {
 } from 'firebase/firestore';
 import {
   OperationType,
+  changeFirebaseDealerPassword,
   createFirebaseDealerAccount,
   db,
   handleFirestoreError,
@@ -32,6 +33,7 @@ import {
   type CentralDeviceRecord,
   type CentralDeviceStatus,
   type CreateDealerFormInput,
+  type DealerCredentialRecord,
   type OrphanedDeletedDealerCandidate,
   type SuperAdminProfile,
 } from '../utils/dealerDirectory';
@@ -101,6 +103,19 @@ function mapAuditDoc(id: string, raw: Record<string, unknown>): CentralAuditLog 
     target: typeof raw.target === 'string' ? raw.target : '',
     details: typeof raw.details === 'string' ? raw.details : '',
     createdAt: toIso(raw.createdAt),
+  };
+}
+
+function mapDealerCredentialDoc(
+  uid: string,
+  raw: Record<string, unknown>
+): DealerCredentialRecord {
+  return {
+    uid,
+    email: typeof raw.email === 'string' ? raw.email : '',
+    currentPassword: typeof raw.currentPassword === 'string' ? raw.currentPassword : '',
+    updatedByRole: raw.updatedByRole === 'admin' ? 'admin' : 'dealer',
+    updatedAt: toIso(raw.updatedAt),
   };
 }
 
@@ -300,6 +315,9 @@ export async function createCentralDealer(
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+
+  // Record active dealer password in Super-Admin-only isolated collection
+  await upsertDealerCredential(uid, email, input.temporaryPassword, 'admin').catch(() => undefined);
 
   await appendCentralAuditLog({
     actorUid: adminUid,
@@ -598,6 +616,90 @@ export async function recreateDeletedDealerProfile(
   }
 }
 
+export async function upsertDealerCredential(
+  uid: string,
+  email: string,
+  currentPassword: string,
+  updatedByRole: 'admin' | 'dealer'
+): Promise<void> {
+  const cleanPassword = currentPassword.trim();
+  const cleanEmail = email.trim().toLowerCase().slice(0, 120);
+  if (!uid || !cleanEmail || cleanPassword.length < 4 || cleanPassword.length > 64) {
+    return;
+  }
+  const path = `dealer_credentials/${uid}`;
+  try {
+    await setDoc(doc(db, 'dealer_credentials', uid), {
+      email: cleanEmail,
+      currentPassword: cleanPassword,
+      updatedByRole,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeDealerCredentials(
+  onUpdate: (credentialsByUid: Record<string, DealerCredentialRecord>) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'dealer_credentials'), limit(250));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const map: Record<string, DealerCredentialRecord> = {};
+      for (const d of snap.docs) {
+        map[d.id] = mapDealerCredentialDoc(d.id, d.data() as Record<string, unknown>);
+      }
+      onUpdate(map);
+    },
+    (error) => {
+      onError?.(error instanceof Error ? error : new Error(String(error)));
+    }
+  );
+}
+
+export async function changeCentralDealerPassword(
+  adminUid: string,
+  adminEmail: string,
+  dealer: CentralDealerProfile,
+  input: {
+    currentPassword: string;
+    newPassword: string;
+    requireChangeOnLogin?: boolean;
+  }
+): Promise<void> {
+  const cleanCurrent = input.currentPassword.trim();
+  const cleanNew = input.newPassword.trim();
+
+  // Step 1: Update the REAL Firebase Auth password via isolated secondary app
+  await changeFirebaseDealerPassword(dealer.email, cleanCurrent, cleanNew);
+
+  // Step 2: Persist updated current password in Super-Admin-only isolated collection
+  await upsertDealerCredential(dealer.uid, dealer.email, cleanNew, 'admin');
+
+  // Step 3: Update dealer profile flag (e.g. mustChangePassword)
+  const path = `dealers/${dealer.uid}`;
+  try {
+    await updateDoc(doc(db, 'dealers', dealer.uid), {
+      mustChangePassword: Boolean(input.requireChangeOnLogin),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+
+  // Step 4: Record audit trail without EVER storing any password value
+  await appendCentralAuditLog({
+    actorUid: adminUid,
+    actorEmail: adminEmail,
+    action: 'DEALER_PASSWORD_CHANGED',
+    target: `${dealer.dealerName} (${dealer.dealerId})`,
+    details: `${dealer.email} hesabının giriş şifresi baş yönetici tarafından doğrudan güncellendi.`,
+  });
+}
+
 export async function sendCentralDealerPasswordReset(
   adminUid: string,
   adminEmail: string,
@@ -632,7 +734,11 @@ export async function recordDealerActivity(
   }
 }
 
-export async function markDealerPasswordChanged(uid: string): Promise<void> {
+export async function markDealerPasswordChanged(
+  uid: string,
+  newPassword?: string,
+  email?: string
+): Promise<void> {
   const path = `dealers/${uid}`;
   try {
     await updateDoc(doc(db, 'dealers', uid), {
@@ -640,6 +746,9 @@ export async function markDealerPasswordChanged(uid: string): Promise<void> {
       lastActiveAt: new Date().toISOString(),
       updatedAt: serverTimestamp(),
     });
+    if (newPassword && email) {
+      await upsertDealerCredential(uid, email, newPassword, 'dealer').catch(() => undefined);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

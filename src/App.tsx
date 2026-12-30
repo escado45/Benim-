@@ -762,9 +762,13 @@ function CaddeGsmShell() {
             : 'Firebase hesabınızın giriş şifresini güvenli bir şekilde güncelleyin.'
         }
         requireCurrentPassword
-        onSuccess={async () => {
+        onSuccess={async (nextPassword) => {
           if (sessionRole === 'dealer' && dealerProfile?.uid) {
-            await markDealerPasswordChanged(dealerProfile.uid);
+            await markDealerPasswordChanged(
+              dealerProfile.uid,
+              nextPassword,
+              dealerProfile.email
+            );
             setDealerProfile((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
           }
           setShowPasswordModal(false);

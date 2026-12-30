@@ -250,6 +250,67 @@ export async function createFirebaseDealerAccount(
   }
 }
 
+/**
+ * Directly updates a dealer's REAL Firebase Authentication password using an
+ * isolated secondary Firebase App instance so the Super Admin's primary session
+ * is NEVER signed out or interrupted.
+ */
+export async function changeFirebaseDealerPassword(
+  email: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ uid: string; email: string }> {
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanCurrent = currentPassword.trim();
+  const cleanNew = newPassword.trim();
+  const secondaryAppName = `dealer-pwd-updater-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
+  const secondaryAuth = getAuth(secondaryApp);
+  try {
+    let credential;
+    try {
+      credential = await signInWithEmailAndPassword(secondaryAuth, cleanEmail, cleanCurrent);
+    } catch (signInErr) {
+      const code =
+        typeof signInErr === 'object' && signInErr !== null && 'code' in signInErr
+          ? String((signInErr as { code?: unknown }).code ?? '')
+          : '';
+      if (
+        code === 'auth/wrong-password' ||
+        code === 'auth/invalid-credential' ||
+        code === 'auth/invalid-login-credentials'
+      ) {
+        throw new Error(
+          'Girilen mevcut şifre bayinin Firebase hesabıyla eşleşmedi. Bayinin güncel şifresini kontrol edin veya "E-posta ile Sıfırla" seçeneğini kullanın.'
+        );
+      }
+      if (code === 'auth/user-not-found') {
+        throw new Error(
+          'Bu e-posta adresine bağlı Firebase Authentication hesabı bulunamadı.'
+        );
+      }
+      throw signInErr;
+    }
+
+    await updatePassword(credential.user, cleanNew);
+    return {
+      uid: credential.user.uid,
+      email: (credential.user.email ?? cleanEmail).trim().toLowerCase(),
+    };
+  } finally {
+    try {
+      await signOut(secondaryAuth);
+    } catch {
+      // Ignore secondary sign-out cleanup errors
+    }
+    try {
+      await deleteApp(secondaryApp);
+    } catch {
+      // Ignore secondary app cleanup errors
+    }
+  }
+}
+
 export async function sendCurrentUserEmailVerification(): Promise<void> {
   if (!auth.currentUser) {
     throw new Error('Aktif Firebase oturumu bulunamadı.');

@@ -62,6 +62,14 @@ export interface CentralAuditLog {
   createdAt: string;
 }
 
+export interface DealerCredentialRecord {
+  uid: string;
+  email: string;
+  currentPassword: string;
+  updatedByRole: 'admin' | 'dealer';
+  updatedAt: string;
+}
+
 export interface OrphanedDeletedDealerCandidate {
   uid: string;
   dealerId: string;
@@ -329,6 +337,67 @@ export function validatePasswordChangeInput(
     return { ok: false, error: 'Yeni şifre mevcut şifreden farklı olmalıdır.' };
   }
   return { ok: true };
+}
+
+export interface AdminDealerPasswordChangeInput {
+  currentPassword: string;
+  newPassword: string;
+  confirmPassword: string;
+}
+
+export function validateAdminDealerPasswordChange(
+  input: AdminDealerPasswordChangeInput
+):
+  | { ok: true; currentPassword: string; newPassword: string }
+  | { ok: false; error: string } {
+  const currentPassword = input.currentPassword.trim();
+  const newPassword = input.newPassword.trim();
+  const confirmPassword = input.confirmPassword.trim();
+
+  if (currentPassword.length < 4 || currentPassword.length > 64) {
+    return {
+      ok: false,
+      error:
+        'Firebase şifresini doğrudan güncellemek için bayinin mevcut şifresini eksiksiz girin.',
+    };
+  }
+  if (newPassword.length < 6) {
+    return { ok: false, error: 'Yeni şifre en az 6 karakter uzunluğunda olmalıdır.' };
+  }
+  if (newPassword.length > 64) {
+    return { ok: false, error: 'Yeni şifre en fazla 64 karakter olabilir.' };
+  }
+  if (newPassword !== confirmPassword) {
+    return { ok: false, error: 'Yeni şifre ve şifre tekrarı eşleşmiyor.' };
+  }
+  if (newPassword === currentPassword) {
+    return { ok: false, error: 'Yeni şifre bayinin mevcut şifresinden farklı olmalıdır.' };
+  }
+
+  return { ok: true, currentPassword, newPassword };
+}
+
+export function maskPasswordForDisplay(
+  password: string | undefined | null,
+  revealed: boolean
+): string {
+  const clean = (password ?? '').trim();
+  if (!clean) return '';
+  if (revealed) return clean;
+  return '•'.repeat(Math.min(12, Math.max(6, clean.length)));
+}
+
+export function generateDealerPassword(seed?: number): string {
+  const prefixes = ['Cadde', 'Gsm', 'Bayi', 'Mobil'];
+  const idx =
+    typeof seed === 'number'
+      ? Math.abs(Math.floor(seed)) % prefixes.length
+      : Math.floor(Math.random() * prefixes.length);
+  const digits =
+    typeof seed === 'number'
+      ? (Math.abs(Math.floor(seed * 7919)) % 9000) + 1000
+      : Math.floor(1000 + Math.random() * 9000);
+  return `${prefixes[idx]}${digits}`;
 }
 
 export const DEALER_ONLINE_THRESHOLD_MS = 65_000;

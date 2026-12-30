@@ -13,7 +13,7 @@ interface PasswordChangeModalProps {
   title: string;
   subtitle: string;
   requireCurrentPassword?: boolean;
-  onSuccess: () => Promise<void> | void;
+  onSuccess: (newPassword?: string) => Promise<void> | void;
   onClose?: () => void;
 }
 
@@ -53,11 +53,12 @@ export const PasswordChangeModal: React.FC<PasswordChangeModalProps> = ({
 
     setIsBusy(true);
     try {
+      const cleanNextPassword = newPassword.trim();
       await updateCurrentUserPassword(
-        newPassword.trim(),
+        cleanNextPassword,
         needsCurrentPassword ? currentPassword.trim() : undefined
       );
-      await onSuccess();
+      await onSuccess(cleanNextPassword);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');

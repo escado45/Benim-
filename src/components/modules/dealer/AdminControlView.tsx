@@ -2,14 +2,18 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckCircle2,
   Cloud,
+  Copy,
   Database,
   Download,
   Edit3,
   Eye,
+  EyeOff,
   KeyRound,
   LogOut,
+  Mail,
   MapPin,
   Plus,
   RefreshCw,
@@ -41,6 +45,7 @@ import {
 } from '../../../firebase';
 import {
   buildCentralDeviceDocId,
+  changeCentralDealerPassword,
   createCentralDealer,
   deleteCentralDealer,
   deleteCentralDevice,
@@ -53,19 +58,24 @@ import {
   subscribeCentralAuditLogs,
   subscribeCentralDealers,
   subscribeCentralDevices,
+  subscribeDealerCredentials,
   updateCentralDealer,
 } from '../../../services/firebaseDealerService';
 import {
   TURKEY_CITIES,
   extractOrphanedDeletedDealers,
   filterCentralDealers,
+  generateDealerPassword,
   getDealerPresence,
+  maskPasswordForDisplay,
+  validateAdminDealerPasswordChange,
   validateCreateDealerInput,
   type CentralAuditLog,
   type CentralDealerProfile,
   type CentralDealerStatus,
   type CentralDeviceRecord,
   type CreateDealerFormInput,
+  type DealerCredentialRecord,
   type DealerPresenceInfo,
   type OrphanedDeletedDealerCandidate,
 } from '../../../utils/dealerDirectory';
@@ -145,6 +155,19 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
   const [editPhone, setEditPhone] = useState('');
   const [editUsername, setEditUsername] = useState('');
 
+  // Super Admin dealer current password vault & direct password change drawer
+  const [dealerCredentials, setDealerCredentials] = useState<
+    Record<string, DealerCredentialRecord>
+  >({});
+  const [revealedPasswordUids, setRevealedPasswordUids] = useState<Record<string, boolean>>({});
+  const [copiedPasswordUid, setCopiedPasswordUid] = useState<string | null>(null);
+  const [passwordDrawerUid, setPasswordDrawerUid] = useState<string | null>(null);
+  const [pwdCurrentInput, setPwdCurrentInput] = useState('');
+  const [pwdNewInput, setPwdNewInput] = useState('');
+  const [pwdConfirmInput, setPwdConfirmInput] = useState('');
+  const [pwdRequireChangeOnLogin, setPwdRequireChangeOnLogin] = useState(false);
+  const [showPwdFormSecrets, setShowPwdFormSecrets] = useState(true);
+
   // Confirm delete / inspect modal
   const [confirmDeleteDealerUid, setConfirmDeleteDealerUid] = useState<string | null>(null);
   const [inspectDealer, setInspectDealer] = useState<CentralDealerProfile | null>(null);
@@ -193,6 +216,13 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       }
     );
 
+    const unsubCredentials = subscribeDealerCredentials(
+      (credMap) => setDealerCredentials(credMap),
+      () => {
+        // Non-blocking
+      }
+    );
+
     const safetyTimer = window.setTimeout(() => {
       if (!dealersReady) setIsLoading(false);
     }, 3500);
@@ -203,6 +233,7 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
       unsubDevices();
       unsubLogs();
       unsubPool();
+      unsubCredentials();
     };
   }, [adminUid]);
 
@@ -351,12 +382,80 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
   };
 
   const handleStartEditDealer = (d: CentralDealerProfile) => {
+    setPasswordDrawerUid(null);
     setEditingDealerUid(d.uid);
     setEditName(d.dealerName);
     setEditCity(d.city);
     setEditPhone(d.phone);
     setEditUsername(d.username);
     setActionError(null);
+  };
+
+  const handleOpenPasswordDrawer = (d: CentralDealerProfile) => {
+    const savedCred = dealerCredentials[d.uid];
+    setEditingDealerUid(null);
+    setPasswordDrawerUid(d.uid);
+    setPwdCurrentInput(savedCred?.currentPassword ?? '');
+    setPwdNewInput('');
+    setPwdConfirmInput('');
+    setPwdRequireChangeOnLogin(false);
+    setShowPwdFormSecrets(true);
+    setActionError(null);
+  };
+
+  const handleClosePasswordDrawer = () => {
+    setPasswordDrawerUid(null);
+    setPwdCurrentInput('');
+    setPwdNewInput('');
+    setPwdConfirmInput('');
+    setPwdRequireChangeOnLogin(false);
+  };
+
+  const handleToggleRevealPassword = (uid: string) => {
+    setRevealedPasswordUids((prev) => ({ ...prev, [uid]: !prev[uid] }));
+  };
+
+  const handleCopyDealerPassword = async (uid: string, password: string) => {
+    try {
+      await navigator.clipboard.writeText(password);
+      setCopiedPasswordUid(uid);
+      window.setTimeout(() => {
+        setCopiedPasswordUid((prev) => (prev === uid ? null : prev));
+      }, 2000);
+    } catch {
+      setActionError('Şifre panoya kopyalanamadı. Göz simgesiyle görüntüleyip elle kopyalayabilirsiniz.');
+    }
+  };
+
+  const handleSaveDealerPassword = async (dealer: CentralDealerProfile) => {
+    setActionError(null);
+    const check = validateAdminDealerPasswordChange({
+      currentPassword: pwdCurrentInput,
+      newPassword: pwdNewInput,
+      confirmPassword: pwdConfirmInput,
+    });
+    if (!check.ok) {
+      setActionError(check.error);
+      return;
+    }
+
+    setIsBusy(true);
+    try {
+      await changeCentralDealerPassword(adminUid, adminEmail, dealer, {
+        currentPassword: check.currentPassword,
+        newPassword: check.newPassword,
+        requireChangeOnLogin: pwdRequireChangeOnLogin,
+      });
+      handleClosePasswordDrawer();
+      setRevealedPasswordUids((prev) => ({ ...prev, [dealer.uid]: true }));
+      flashNotice(
+        `${dealer.dealerName} (${dealer.email}) şifresi Firebase üzerinde doğrudan güncellendi. Bayi yeni şifresiyle hemen giriş yapabilir.`
+      );
+    } catch (err) {
+      setActionError(mapFirebaseAuthError(err));
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const handleSaveEditDealer = async (dealerUid: string) => {
@@ -943,6 +1042,13 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
               {filteredDealers.map((dealer) => {
                 const isFrozen = dealer.status === 'frozen';
                 const isEditing = editingDealerUid === dealer.uid;
+                const isChangingPassword = passwordDrawerUid === dealer.uid;
+                const credential = dealerCredentials[dealer.uid];
+                const isPasswordRevealed = Boolean(revealedPasswordUids[dealer.uid]);
+                const maskedPassword = maskPasswordForDisplay(
+                  credential?.currentPassword,
+                  isPasswordRevealed
+                );
                 const presence =
                   presenceByDealerUid.get(dealer.uid) ??
                   getDealerPresence(dealer, devices, nowMs);
@@ -1057,6 +1163,84 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                       </div>
                     </dl>
 
+                    {/* Super Admin Current Dealer Password Display Bar */}
+                    <div className="rounded-xl bg-blue-50/50 border border-blue-100 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-900 uppercase">
+                          <KeyRound className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                          Güncel Şifre:
+                        </span>
+                        {credential?.currentPassword ? (
+                          <>
+                            <span
+                              className="font-mono text-xs font-extrabold text-slate-900 bg-white px-2.5 py-0.5 rounded-lg border border-blue-200 select-all"
+                              data-testid={`dealer-pwd-value-${dealer.uid}`}
+                            >
+                              {maskedPassword}
+                            </span>
+                            <span className="text-[10px] font-semibold text-slate-500">
+                              ({credential.updatedByRole === 'admin' ? 'Yönetici' : 'Bayi'} ·{' '}
+                              {formatDateTime(credential.updatedAt)})
+                            </span>
+                          </>
+                        ) : (
+                          <span className="text-[11px] font-medium text-slate-500">
+                            Henüz kaydedilmedi (Bayi giriş yapınca otomatik görünür)
+                          </span>
+                        )}
+                      </div>
+
+                      {credential?.currentPassword && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleRevealPassword(dealer.uid)}
+                            aria-label={
+                              isPasswordRevealed
+                                ? `${dealer.dealerName} şifresini gizle`
+                                : `${dealer.dealerName} güncel şifresini göster`
+                            }
+                            className="min-h-[30px] px-2.5 rounded-lg bg-white border border-blue-200 text-blue-800 hover:bg-blue-100 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                          >
+                            {isPasswordRevealed ? (
+                              <>
+                                <EyeOff className="w-3.5 h-3.5" />
+                                Gizle
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="w-3.5 h-3.5" />
+                                Göster
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyDealerPassword(
+                                dealer.uid,
+                                credential.currentPassword
+                              )
+                            }
+                            aria-label={`${dealer.dealerName} şifresini kopyala`}
+                            className="min-h-[30px] px-2.5 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                          >
+                            {copiedPasswordUid === dealer.uid ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                Kopyalandı
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                Kopyala
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
                     {isEditing ? (
                       <div className="rounded-xl bg-blue-50/70 border border-blue-200 p-3 space-y-2.5">
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1111,6 +1295,145 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                           </button>
                         </div>
                       </div>
+                    ) : isChangingPassword ? (
+                      <div className="rounded-xl bg-blue-50/80 border-2 border-blue-200 p-3.5 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-extrabold text-blue-950 flex items-center gap-1.5">
+                              <KeyRound className="w-4 h-4 text-blue-700" />
+                              Bayi Şifresini Doğrudan Değiştir
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-0.5">
+                              Bayinin güncel şifresini doğrulayıp yeni şifresini Firebase üzerinde anında günceller. Yönetici oturumunuz kapanmaz.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowPwdFormSecrets((v) => !v)}
+                            className="min-h-[30px] px-2.5 rounded-lg bg-white border border-blue-200 text-blue-800 text-[11px] font-bold inline-flex items-center gap-1"
+                          >
+                            {showPwdFormSecrets ? (
+                              <>
+                                <EyeOff className="w-3.5 h-3.5" />
+                                Şifreleri Gizle
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="w-3.5 h-3.5" />
+                                Şifreleri Göster
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          <div>
+                            <label
+                              htmlFor={`pwd-current-${dealer.uid}`}
+                              className="block text-[11px] font-bold text-slate-700 mb-1"
+                            >
+                              Güncel Şifre *
+                            </label>
+                            <input
+                              id={`pwd-current-${dealer.uid}`}
+                              type={showPwdFormSecrets ? 'text' : 'password'}
+                              value={pwdCurrentInput}
+                              onChange={(e) => setPwdCurrentInput(e.target.value)}
+                              placeholder="Bayinin mevcut şifresi"
+                              className="w-full min-h-[38px] px-3 rounded-lg border border-blue-200 bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                            />
+                          </div>
+
+                          <div>
+                            <div className="flex items-center justify-between mb-1">
+                              <label
+                                htmlFor={`pwd-new-${dealer.uid}`}
+                                className="block text-[11px] font-bold text-slate-700"
+                              >
+                                Yeni Şifre (en az 6 karakter) *
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const generated = generateDealerPassword();
+                                  setPwdNewInput(generated);
+                                  setPwdConfirmInput(generated);
+                                  setShowPwdFormSecrets(true);
+                                }}
+                                className="text-[10px] font-extrabold text-blue-700 hover:underline inline-flex items-center gap-0.5"
+                              >
+                                <RefreshCw className="w-2.5 h-2.5" />
+                                Oluştur
+                              </button>
+                            </div>
+                            <input
+                              id={`pwd-new-${dealer.uid}`}
+                              type={showPwdFormSecrets ? 'text' : 'password'}
+                              value={pwdNewInput}
+                              onChange={(e) => setPwdNewInput(e.target.value)}
+                              placeholder="Yeni şifre"
+                              className="w-full min-h-[38px] px-3 rounded-lg border border-blue-200 bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                            />
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor={`pwd-confirm-${dealer.uid}`}
+                              className="block text-[11px] font-bold text-slate-700 mb-1"
+                            >
+                              Yeni Şifre Tekrarı *
+                            </label>
+                            <input
+                              id={`pwd-confirm-${dealer.uid}`}
+                              type={showPwdFormSecrets ? 'text' : 'password'}
+                              value={pwdConfirmInput}
+                              onChange={(e) => setPwdConfirmInput(e.target.value)}
+                              placeholder="Yeni şifre tekrar"
+                              className="w-full min-h-[38px] px-3 rounded-lg border border-blue-200 bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                            />
+                          </div>
+                        </div>
+
+                        <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-700 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={pwdRequireChangeOnLogin}
+                            onChange={(e) => setPwdRequireChangeOnLogin(e.target.checked)}
+                            className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                          />
+                          Bayi ilk girişte kendi yeni şifresini belirlemek zorunda olsun
+                        </label>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-blue-200/70">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleSendPasswordReset(dealer)}
+                            className="min-h-[34px] px-3 rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 text-[11px] font-bold inline-flex items-center gap-1.5"
+                          >
+                            <Mail className="w-3.5 h-3.5 text-blue-700" />
+                            E-posta ile Sıfırlama Gönder
+                          </button>
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleClosePasswordDrawer}
+                              className="min-h-[34px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-700"
+                            >
+                              Vazgeç
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleSaveDealerPassword(dealer)}
+                              className="min-h-[34px] px-4 rounded-lg bg-blue-700 text-white hover:bg-blue-800 text-xs font-bold disabled:opacity-50"
+                            >
+                              {isBusy ? 'Güncelleniyor...' : 'Şifreyi Güncelle'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
                         <button
@@ -1129,6 +1452,16 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                           Düzenle
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleOpenPasswordDrawer(dealer)}
+                          className="min-h-[36px] px-3 rounded-xl bg-blue-700 text-white hover:bg-blue-800 text-xs font-bold inline-flex items-center gap-1.5"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          Şifre Değiştir
                         </button>
 
                         <button
@@ -1160,8 +1493,8 @@ export const AdminControlView: React.FC<AdminControlViewProps> = ({
                           onClick={() => void handleSendPasswordReset(dealer)}
                           className="min-h-[36px] px-3 rounded-xl bg-slate-100 text-slate-800 hover:bg-slate-200 text-xs font-bold inline-flex items-center gap-1.5"
                         >
-                          <KeyRound className="w-3.5 h-3.5" />
-                          Şifre Sıfırla
+                          <Mail className="w-3.5 h-3.5" />
+                          Sıfırlama Maili
                         </button>
 
                         {confirmDeleteDealerUid === dealer.uid ? (

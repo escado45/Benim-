@@ -124,6 +124,19 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidDealerCredential(data) {
+      return data.keys().hasAll([
+        'email', 'currentPassword', 'updatedByRole', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'email', 'currentPassword', 'updatedByRole', 'updatedAt'
+      ])
+      && data.email is string && data.email.size() >= 5 && data.email.size() <= 120
+      && data.currentPassword is string && data.currentPassword.size() >= 4 && data.currentPassword.size() <= 64
+      && data.updatedByRole in ['admin', 'dealer']
+      && data.updatedAt is timestamp;
+    }
+
     function isValidRegisteredDevice(data) {
       return data.keys().hasAll([
         'identityCode', 'dealerUid', 'dealerId', 'dealerName', 'email', 'city',
@@ -458,6 +471,41 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'lastLoginAt', 'lastActiveAt', 'mustChangePassword', 'updatedAt'
             ])
+          )
+        );
+      allow delete: if isValidId(dealerUid) && isSuperAdmin();
+    }
+
+    match /dealer_credentials/{dealerUid} {
+      allow get: if isValidId(dealerUid) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isSignedIn()
+        && isValidId(dealerUid)
+        && isValidDealerCredential(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          (isSuperAdmin() && incoming().updatedByRole == 'admin')
+          || (
+            isActiveDealer()
+            && request.auth.uid == dealerUid
+            && incoming().updatedByRole == 'dealer'
+            && incoming().email == get(/databases/$(database)/documents/dealers/$(dealerUid)).data.email
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(dealerUid)
+        && isValidDealerCredential(incoming())
+        && incoming().email == existing().email
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'currentPassword', 'updatedByRole', 'updatedAt'
+        ])
+        && (
+          (isSuperAdmin() && incoming().updatedByRole == 'admin')
+          || (
+            isActiveDealer()
+            && request.auth.uid == dealerUid
+            && incoming().updatedByRole == 'dealer'
           )
         );
       allow delete: if isValidId(dealerUid) && isSuperAdmin();
